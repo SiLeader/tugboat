@@ -40,6 +40,8 @@ pub struct VmRunRequest {
     pub restore_source_id: Option<String>,
     #[serde(default)]
     pub user: VmExecUser,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netns_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,12 +86,22 @@ pub struct VmIncomingMigrationConfig {
 pub struct VmNetworkConfig {
     pub iface_name: String,
     pub mac_address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VmUefiConfig {
     pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum VmFsBackend {
+    #[default]
+    Virtiofs,
+    Virtio9p,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +115,10 @@ pub struct VmVolumeConfig {
     pub read_only: bool,
     #[serde(default)]
     pub mount_tag: String,
+    #[serde(default)]
+    pub fs_backend: VmFsBackend,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_cache_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +137,8 @@ impl VmVolumeConfig {
             format: format.into(),
             read_only,
             mount_tag: String::new(),
+            fs_backend: VmFsBackend::default(),
+            fs_cache_mode: None,
         }
     }
 
@@ -135,6 +153,8 @@ impl VmVolumeConfig {
             format: default_vm_volume_format(),
             read_only,
             mount_tag: mount_tag.into(),
+            fs_backend: VmFsBackend::default(),
+            fs_cache_mode: None,
         }
     }
 }
@@ -176,6 +196,7 @@ mod tests {
             restore_handle: None,
             restore_source_id: None,
             user: VmExecUser::default(),
+            netns_dir: None,
         };
 
         let value = serde_json::to_value(request).expect("serialize");

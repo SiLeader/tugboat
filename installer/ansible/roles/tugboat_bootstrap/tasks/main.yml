@@ -367,13 +367,8 @@
       metadata:
         name: "{{ tugboat_cluster_network_class_name }}"
       spec:
-        cniPlugin: flannel
-        flannel:
-          subnetFile: /run/flannel/subnet.env
-          dataDir: /var/lib/cni/flannel
-          hairpinMode: true
-          defaultGateway: true
-        subnet: "{{ tugboat_cni_subnet }}"
+        cniConfig: >-
+          {"cniVersion":"1.0.0","name":"flannel","plugins":[{"type":"flannel","subnetFile":"/run/flannel/subnet.env","dataDir":"/var/lib/cni/flannel","delegate":{"hairpinMode":true,"isDefaultGateway":true}}]}
     status_code:
       - 200
       - 201

@@ -19,7 +19,10 @@ kind: ClusterNetworkClass
 metadata:
   name: demo-network
 spec:
-  subnet: 10.100.0.0/24
-  cniPlugin: bridge
-  internetAccess: true
-  clusterNetwork: false
+  bridge:
+    subnet: 10.100.0.0/24
+    isGateway: false
+    ipMasquerade: true
+  binding:
+    mode: TcRedirect
+    guestConfigMode: Dhcp

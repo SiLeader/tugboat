@@ -127,25 +127,26 @@ struct Config {
 pub fn run() {
     let args = Args::parse();
     let result = (|| -> Result<()> {
-        match &args.subcommand {
-            SubCommand::Run(run_args) => run::prepare(run_args)?,
-            SubCommand::Create(create_args) => create::prepare(create_args)?,
-            _ => {}
-        }
-
         let config: Config = tugboat_runtime_common::config::load_component_toml_config(
             "tugboat-cloud-hypervisor-runtime",
             &args.config,
         )?;
         let Config { cloud_hypervisor } = config;
+
+        let prepared_request = match &args.subcommand {
+            SubCommand::Run(run_args) => Some(run::prepare(run_args)?),
+            SubCommand::Create(create_args) => Some(create::prepare(create_args)?),
+            _ => None,
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
 
         runtime.block_on(async move {
             match (args.subcommand, cloud_hypervisor) {
-                (SubCommand::Run(run_args), cloud_hypervisor) => {
-                    run::run(cloud_hypervisor, run_args).await
+                (SubCommand::Run(_), cloud_hypervisor) => {
+                    let req = prepared_request.expect("run prepare returns request");
+                    run::run(cloud_hypervisor, req).await
                 }
                 (SubCommand::Status(status_args), cloud_hypervisor) => {
                     status::status(cloud_hypervisor, status_args).await
@@ -153,8 +154,9 @@ pub fn run() {
                 (SubCommand::MigrationStatus(status_args), cloud_hypervisor) => {
                     migration_status::status(cloud_hypervisor, status_args).await
                 }
-                (SubCommand::Create(create_args), cloud_hypervisor) => {
-                    create::create(cloud_hypervisor, create_args).await
+                (SubCommand::Create(_), cloud_hypervisor) => {
+                    let req = prepared_request.expect("create prepare returns request");
+                    create::create(cloud_hypervisor, req).await
                 }
                 (SubCommand::Hotplug(hotplug_args), cloud_hypervisor) => {
                     hotplug::run(cloud_hypervisor, hotplug_args).await

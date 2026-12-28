@@ -37,6 +37,7 @@ pub(crate) struct RuntimeCreateRequest<'a> {
     pub restore_source_id: Option<String>,
     pub networks: Vec<VmNetworkConfig>,
     pub volumes: Vec<VmVolumeConfig>,
+    pub netns_dir: Option<String>,
     pub fingerprints: ShipFingerprints,
     pub published_volumes: Vec<PublishedVolume>,
 }
@@ -65,6 +66,7 @@ impl RuntimeOperator {
             restore_source_id,
             networks,
             volumes,
+            netns_dir,
             fingerprints,
             published_volumes,
         } = request;
@@ -110,6 +112,7 @@ impl RuntimeOperator {
                 enabled: ship_spec.uefi.map(|u| u.enabled).unwrap_or(false),
             },
             volumes,
+            netns_dir,
         };
         debug!("Creating VM: {:?}", vm_config);
         let pid = self.operator.create(vm_config).await?;

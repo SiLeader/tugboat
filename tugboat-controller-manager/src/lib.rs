@@ -12,6 +12,7 @@ use service_account_token_controller::ServiceAccountTokenController;
 use ship_snapshot_volumes::ShipSnapshotVolumesController;
 use tugboat_client::TugboatClient;
 use tugboat_csi_operator::TugboatCsiOperator;
+use volume_attachment::{AttachDetachController, VolumeAttachmentController};
 use volume_snapshot::VolumeSnapshotController;
 
 mod aggregated_clusterrole;
@@ -30,6 +31,7 @@ mod pvc_provisioner;
 mod replicaset;
 mod service_account_token_controller;
 mod ship_snapshot_volumes;
+mod volume_attachment;
 mod volume_snapshot;
 mod workload;
 
@@ -72,6 +74,12 @@ pub async fn run_with_config_file(path: impl AsRef<std::path::Path>) {
     ));
     tcm.add_controller(ServiceAccountTokenController::new(client.clone()));
     tcm.add_controller(AggregatedClusterRoleController::new(client.clone()));
+    tcm.add_controller(AttachDetachController::new(client.clone(), config.clone()));
+    tcm.add_controller(VolumeAttachmentController::new(
+        client.clone(),
+        csi_operator.clone(),
+        config.clone(),
+    ));
     tcm.add_controller(PersistentVolumeCleanupController::new(
         client,
         csi_operator,

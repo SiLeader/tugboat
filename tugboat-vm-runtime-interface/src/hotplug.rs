@@ -39,6 +39,8 @@ pub struct VmCpuHotplugConfig {
 #[serde(rename_all = "camelCase")]
 pub struct VmMemoryHotplugConfig {
     pub size: u64,
+    #[serde(default)]
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -123,6 +125,12 @@ pub fn sanitize_identifier(value: &str) -> String {
         .into_iter()
         .map(|byte| format!("{:02x}", byte))
         .collect::<String>()
+}
+
+/// Derive a QEMU-compatible blockdev `node-name` within QEMU's 31-character limit.
+pub fn qemu_block_node_name(key: &str) -> String {
+    let short = &key[..key.len().min(27)];
+    format!("blk-{short}")
 }
 
 pub fn normalize_identifier_key(value: &str, prefixes: &[&str]) -> String {
@@ -247,10 +255,12 @@ mod tests {
             cpu: Some(VmCpuHotplugConfig { cores: 4 }),
             memory: Some(VmMemoryHotplugConfig {
                 size: 8 * 1024 * 1024 * 1024,
+                shared: false,
             }),
             nics_added: vec![VmNetworkConfig {
                 iface_name: "tap0".to_string(),
                 mac_address: "02:00:00:00:00:01".to_string(),
+                mtu: None,
             }],
             nics_removed: vec!["net-02:00:00:00:00:02".to_string()],
             volumes_added: vec![VmVolumeConfig::block("/var/lib/vm/disk1.img", "raw", false)],
@@ -411,6 +421,8 @@ mod tests {
                 format: "raw".to_string(),
                 read_only: false,
                 mount_tag: "shared".to_string(),
+                fs_backend: crate::run::VmFsBackend::Virtiofs,
+                fs_cache_mode: None,
             }],
             volumes_removed: vec![],
         };
@@ -448,5 +460,14 @@ mod tests {
 
         assert!(nic_key.starts_with("nic-"));
         assert!(volume_key.starts_with("dev-"));
+    }
+
+    #[test]
+    fn qemu_block_node_name_fits_31_char_limit() {
+        let key = sanitize_identifier("/var/lib/tugboat-agent/csi/ship-uid/data-disk.block");
+        let node_name = super::qemu_block_node_name(&key);
+        assert!(node_name.starts_with("blk-"));
+        assert_eq!(node_name.len(), 31);
+        assert!(super::qemu_block_node_name("short").len() <= 31);
     }
 }

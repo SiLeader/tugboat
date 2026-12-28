@@ -203,6 +203,9 @@ mod tests {
             all_persistent_volume_claims: Vec::new(),
             all_persistent_volumes: Vec::new(),
             all_storage_classes: Vec::new(),
+            all_csi_nodes: Vec::new(),
+            all_csi_drivers: Vec::new(),
+            all_volume_attachments: Vec::new(),
         }
     }
 

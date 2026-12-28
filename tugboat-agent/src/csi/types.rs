@@ -13,17 +13,24 @@
 // limitations under the License.
 
 use crate::mountns;
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
+use std::sync::Arc;
 use tugboat_csi_operator::{CsiAccessMode, CsiAccessType};
 
 pub(crate) const READ_ONLY_MANY: &str = "ReadOnlyMany";
 pub(crate) const READ_WRITE_ONCE: &str = "ReadWriteOnce";
 pub(crate) const READ_WRITE_MANY: &str = "ReadWriteMany";
+pub(crate) const READ_WRITE_ONCE_POD: &str = "ReadWriteOncePod";
 
-pub(crate) const ACCESS_MODE_PRIORITY: [&str; 3] =
-    [READ_WRITE_MANY, READ_WRITE_ONCE, READ_ONLY_MANY];
+pub(crate) const ACCESS_MODE_PRIORITY: [&str; 4] = [
+    READ_WRITE_MANY,
+    READ_WRITE_ONCE_POD,
+    READ_WRITE_ONCE,
+    READ_ONLY_MANY,
+];
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CsiError {
@@ -134,18 +141,31 @@ pub(crate) struct ResolvedCsiSecrets {
 
 #[derive(Clone, Default, Debug)]
 pub struct CsiDrivers {
-    pub(crate) drivers: HashMap<String, String>,
+    pub(crate) drivers: Arc<DashMap<String, String>>,
 }
 
 impl CsiDrivers {
-    pub fn get(&self, driver: &str) -> Option<&str> {
-        self.drivers.get(driver).map(|s| s.as_str())
+    pub fn get(&self, driver: &str) -> Option<String> {
+        self.drivers.get(driver).map(|s| s.value().clone())
+    }
+
+    pub fn sync_from(&self, next: &HashMap<String, String>) {
+        self.drivers.retain(|k, _| next.contains_key(k));
+        for (k, v) in next {
+            self.drivers.insert(k.clone(), v.clone());
+        }
     }
 }
 
 impl From<HashMap<String, String>> for CsiDrivers {
     fn from(drivers: HashMap<String, String>) -> Self {
-        Self { drivers }
+        let map = DashMap::new();
+        for (k, v) in drivers {
+            map.insert(k, v);
+        }
+        Self {
+            drivers: Arc::new(map),
+        }
     }
 }
 
@@ -158,6 +178,7 @@ impl TryConvertFromString for CsiAccessMode {
         match value {
             READ_ONLY_MANY => Ok(CsiAccessMode::ReadOnlyMany),
             READ_WRITE_ONCE => Ok(CsiAccessMode::ReadWriteOnce),
+            READ_WRITE_ONCE_POD => Ok(CsiAccessMode::ReadWriteOncePod),
             READ_WRITE_MANY => Ok(CsiAccessMode::ReadWriteMany),
             _ => Err(CsiError::UnrecognizedAccessMode(value.to_string())),
         }

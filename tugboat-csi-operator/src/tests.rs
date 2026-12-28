@@ -881,6 +881,7 @@ async fn node_expand_rejects_non_positive_capacity() {
             CsiAccessMode::ReadWriteOnce,
             CsiAccessType::Filesystem,
             None,
+            Vec::new(),
             HashMap::new(),
         )
         .await
@@ -940,6 +941,7 @@ async fn can_expand_volume_over_uds() {
             CsiAccessMode::ReadWriteOnce,
             CsiAccessType::Filesystem,
             Some("xfs".to_string()),
+            Vec::new(),
             HashMap::from([("token".to_string(), "secret".to_string())]),
         )
         .await
@@ -977,4 +979,186 @@ async fn node_capabilities_returns_empty_on_unimplemented() {
         .expect("unimplemented node capabilities should be treated as empty");
 
     assert!(capabilities.is_empty());
+}
+
+#[test]
+fn csi_endpoint_rejects_http_unless_explicitly_allowed() {
+    use crate::CsiEndpoint;
+    assert!(matches!(
+        CsiEndpoint::from_uri("http://127.0.0.1:10000", None, false),
+        Err(Error::InsecureHttpDisallowed(_))
+    ));
+    assert!(CsiEndpoint::from_uri("http://127.0.0.1:10000", None, true).is_ok());
+    assert!(CsiEndpoint::from_uri("https://csi.example.com:8443", None, false).is_ok());
+    assert!(CsiEndpoint::from_uri("unix:///var/lib/csi/csi.sock", None, false).is_ok());
+}
+
+#[test]
+fn csi_endpoint_cache_key_changes_with_tls_config() {
+    use crate::{CsiEndpoint, CsiTlsConfig};
+    let a = CsiEndpoint::from_uri(
+        "https://csi.example.com:8443",
+        Some(CsiTlsConfig {
+            ca_cert_path: Some("/etc/a/ca.crt".to_string()),
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    let b = CsiEndpoint::from_uri(
+        "https://csi.example.com:8443",
+        Some(CsiTlsConfig {
+            ca_cert_path: Some("/etc/b/ca.crt".to_string()),
+            ..Default::default()
+        }),
+        false,
+    )
+    .unwrap();
+    assert_ne!(a.cache_key(), b.cache_key());
+}
+
+#[tokio::test]
+async fn identity_and_node_get_info_work_over_uds() {
+    use crate::proto::csi::v1::identity_server::{Identity, IdentityServer};
+    use crate::proto::csi::v1::plugin_capability;
+    use crate::proto::csi::v1::plugin_capability::service::Type as SvcType;
+    use crate::proto::csi::v1::{
+        GetPluginCapabilitiesRequest, GetPluginCapabilitiesResponse, GetPluginInfoRequest,
+        GetPluginInfoResponse, PluginCapability, ProbeRequest, ProbeResponse, Topology,
+    };
+    use crate::{CsiEndpoint, PluginCapability as OpCap, ProbeState};
+
+    struct FakeIdentity;
+    #[tonic::async_trait]
+    impl Identity for FakeIdentity {
+        async fn get_plugin_info(
+            &self,
+            _: Request<GetPluginInfoRequest>,
+        ) -> Result<Response<GetPluginInfoResponse>, Status> {
+            Ok(Response::new(GetPluginInfoResponse {
+                name: "test.csi.tugboat.cloud".to_string(),
+                vendor_version: "1.2.3".to_string(),
+                manifest: HashMap::new(),
+            }))
+        }
+        async fn get_plugin_capabilities(
+            &self,
+            _: Request<GetPluginCapabilitiesRequest>,
+        ) -> Result<Response<GetPluginCapabilitiesResponse>, Status> {
+            Ok(Response::new(GetPluginCapabilitiesResponse {
+                capabilities: vec![PluginCapability {
+                    r#type: Some(plugin_capability::Type::Service(
+                        plugin_capability::Service {
+                            r#type: SvcType::ControllerService as i32,
+                        },
+                    )),
+                }],
+            }))
+        }
+        async fn probe(&self, _: Request<ProbeRequest>) -> Result<Response<ProbeResponse>, Status> {
+            Ok(Response::new(ProbeResponse { ready: Some(true) }))
+        }
+    }
+
+    struct FakeInfoNode;
+    #[tonic::async_trait]
+    impl Node for FakeInfoNode {
+        async fn node_stage_volume(
+            &self,
+            _: Request<NodeStageVolumeRequest>,
+        ) -> Result<Response<NodeStageVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_unstage_volume(
+            &self,
+            _: Request<NodeUnstageVolumeRequest>,
+        ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_publish_volume(
+            &self,
+            _: Request<NodePublishVolumeRequest>,
+        ) -> Result<Response<NodePublishVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_unpublish_volume(
+            &self,
+            _: Request<NodeUnpublishVolumeRequest>,
+        ) -> Result<Response<NodeUnpublishVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_get_volume_stats(
+            &self,
+            _: Request<NodeGetVolumeStatsRequest>,
+        ) -> Result<Response<NodeGetVolumeStatsResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_expand_volume(
+            &self,
+            _: Request<NodeExpandVolumeRequest>,
+        ) -> Result<Response<NodeExpandVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn node_get_capabilities(
+            &self,
+            _: Request<NodeGetCapabilitiesRequest>,
+        ) -> Result<Response<NodeGetCapabilitiesResponse>, Status> {
+            Ok(Response::new(NodeGetCapabilitiesResponse::default()))
+        }
+        async fn node_get_info(
+            &self,
+            _: Request<NodeGetInfoRequest>,
+        ) -> Result<Response<NodeGetInfoResponse>, Status> {
+            Ok(Response::new(NodeGetInfoResponse {
+                node_id: "driver-node-1".to_string(),
+                max_volumes_per_node: 16,
+                accessible_topology: Some(Topology {
+                    segments: HashMap::from([(
+                        "topology.kubernetes.io/zone".to_string(),
+                        "zone-a".to_string(),
+                    )]),
+                }),
+            }))
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "tugboat-csi-id-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("csi.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let incoming = UnixListenerStream::new(listener);
+    let _srv = tokio::spawn(
+        tonic::transport::Server::builder()
+            .add_service(IdentityServer::new(FakeIdentity))
+            .add_service(NodeServer::new(FakeInfoNode))
+            .serve_with_incoming(incoming),
+    );
+
+    let op = TugboatCsiOperator::default();
+    let ep = CsiEndpoint::unix(sock.to_string_lossy().to_string());
+    let info = op.get_plugin_info(&ep).await.unwrap();
+    assert_eq!(info.name, "test.csi.tugboat.cloud");
+    assert_eq!(info.vendor_version, "1.2.3");
+    let caps = op.get_plugin_capabilities(&ep).await.unwrap();
+    assert_eq!(caps, vec![OpCap::ControllerService]);
+    assert_eq!(op.probe(&ep).await.unwrap(), ProbeState::Ready);
+
+    let node_info = op.node_get_info(&sock.to_string_lossy()).await.unwrap();
+    assert_eq!(node_info.node_id, "driver-node-1");
+    assert_eq!(node_info.max_volumes_per_node, 16);
+    assert_eq!(
+        node_info
+            .accessible_topology
+            .get("topology.kubernetes.io/zone")
+            .map(String::as_str),
+        Some("zone-a")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

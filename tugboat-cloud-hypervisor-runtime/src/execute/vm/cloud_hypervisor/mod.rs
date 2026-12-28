@@ -57,6 +57,7 @@ impl<'a> CloudHypervisorVm<'a> {
             )?;
         }
         for (idx, volume) in self.args.volumes.iter().enumerate() {
+            tugboat_runtime_common::virtiofs::validate_volume_host_path(&volume.host_path)?;
             match volume.kind {
                 VmVolumeKind::Block => {
                     validate_ch_option_value(
@@ -65,9 +66,14 @@ impl<'a> CloudHypervisorVm<'a> {
                     )?;
                 }
                 VmVolumeKind::Filesystem => {
-                    return Err(crate::Error::ActionFailed(format!(
-                        "filesystem volumes are not supported for Cloud Hypervisor until a virtio-fs backend is configured (volumes[{idx}])"
-                    )));
+                    validate_ch_option_value(
+                        &volume.host_path,
+                        &format!("volumes[{idx}].host_path"),
+                    )?;
+                    validate_ch_option_value(
+                        &volume.mount_tag,
+                        &format!("volumes[{idx}].mount_tag"),
+                    )?;
                 }
             }
         }
@@ -103,6 +109,15 @@ impl<'a> CloudHypervisorVm<'a> {
         validate_safe_id(&self.args.id, "vm id")?;
         self.validate_ch_inputs(boot_disk)?;
 
+        let virtiofs_specs = tugboat_runtime_common::virtiofs::plan_virtiofs_sockets(
+            &self.args.id,
+            &self.args.volumes,
+        )?;
+        let memory_arg = if virtiofs_specs.is_empty() {
+            format!("size={}", self.args.memory.size)
+        } else {
+            format!("size={},shared=on", self.args.memory.size)
+        };
         let mut args = vec![
             "--api-socket".into(),
             self.config.get_api_socket_path(&self.args.id),
@@ -111,7 +126,7 @@ impl<'a> CloudHypervisorVm<'a> {
             "--cpus".into(),
             format!("boot={}", self.args.cpu.cores),
             "--memory".into(),
-            format!("size={}", self.args.memory.size),
+            memory_arg,
         ];
 
         if let Some(restore_handle) = &self.args.restore_handle {
@@ -143,25 +158,27 @@ impl<'a> CloudHypervisorVm<'a> {
 
         for network in &self.args.networks {
             args.push("--net".into());
-            args.push(format!(
-                "tap={},mac={}",
-                network.iface_name, network.mac_address
-            ));
+            let mut net_arg = format!("tap={},mac={}", network.iface_name, network.mac_address);
+            if let Some(mtu) = network.mtu {
+                net_arg.push_str(&format!(",mtu={mtu}"));
+            }
+            args.push(net_arg);
         }
 
-        for (idx, volume) in self.args.volumes.iter().enumerate() {
-            match volume.kind {
-                VmVolumeKind::Block => {
-                    let readonly = if volume.read_only { "on" } else { "off" };
-                    args.push("--disk".into());
-                    args.push(format!("path={},readonly={readonly}", volume.host_path));
-                }
-                VmVolumeKind::Filesystem => {
-                    return Err(crate::Error::ActionFailed(format!(
-                        "filesystem volumes are not supported for Cloud Hypervisor until a virtio-fs backend is configured (volumes[{idx}])"
-                    )));
-                }
+        for volume in &self.args.volumes {
+            if volume.kind == VmVolumeKind::Block {
+                let readonly = if volume.read_only { "on" } else { "off" };
+                args.push("--disk".into());
+                args.push(format!("path={},readonly={readonly}", volume.host_path));
             }
+        }
+        for spec in &virtiofs_specs {
+            args.push("--fs".into());
+            args.push(format!(
+                "tag={},socket={},num_queues=1,queue_size=512",
+                spec.mount_tag,
+                spec.socket_path.display()
+            ));
         }
 
         args.extend([
@@ -182,17 +199,91 @@ impl RunVm for CloudHypervisorVm<'_> {
         debug!("CloudHypervisorVm = {self:?}");
 
         let boot_disk = self.create_boot_disk().await?;
+        if self.args.user.user.is_some() || self.args.user.group.is_some() {
+            tugboat_runtime_common::pre::chown_for_exec_user(
+                std::path::Path::new(&boot_disk.path),
+                &self.args.user,
+            )?;
+            let boot_meta = std::path::PathBuf::from(format!(
+                "{}/{}.boot.json",
+                self.config.disk_image_location, self.args.id
+            ));
+            if boot_meta.exists() {
+                tugboat_runtime_common::pre::chown_for_exec_user(&boot_meta, &self.args.user)?;
+            }
+            for stale_path in [
+                self.config.get_api_socket_path(&self.args.id),
+                self.config.get_event_path(&self.args.id),
+            ] {
+                match std::fs::remove_file(&stale_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(crate::Error::Io(e)),
+                }
+            }
+            for vol in &self.args.volumes {
+                if vol.kind == VmVolumeKind::Block {
+                    let p = std::path::Path::new(&vol.host_path);
+                    if p.exists() {
+                        tugboat_runtime_common::pre::chown_for_exec_user(p, &self.args.user)?;
+                    }
+                }
+            }
+        }
         let args = self.build_cli_args(&boot_disk)?;
+        let virtiofs_specs = tugboat_runtime_common::virtiofs::plan_virtiofs_sockets(
+            &self.args.id,
+            &self.args.volumes,
+        )?;
+        let socket_owner = if self.args.user.user.is_some() || self.args.user.group.is_some() {
+            Some((self.args.user.user, self.args.user.group))
+        } else {
+            None
+        };
+        if !virtiofs_specs.is_empty() {
+            let _ = tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::spawn_all(
+                std::path::Path::new(tugboat_runtime_common::virtiofs::DEFAULT_VIRTIOFSD_BIN),
+                &self.args.id,
+                &virtiofs_specs,
+                socket_owner,
+            )?;
+        }
+
+        if let Err(err) =
+            tugboat_runtime_common::pre::change_running_user_and_group(&self.args.user)
+        {
+            tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                &self.args.id,
+            );
+            return Err(err.into());
+        }
 
         if let Some(incoming) = &self.args.incoming {
-            self.run_for_incoming_migration(&args, incoming.port).await
+            let res = self.run_for_incoming_migration(&args, incoming.port).await;
+            if nix::unistd::Uid::effective().is_root() {
+                tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                    &self.args.id,
+                );
+            }
+            res
         } else if self.args.restore_handle.is_some() {
-            self.run_for_restore(&args).await
+            let res = self.run_for_restore(&args).await;
+            if nix::unistd::Uid::effective().is_root() {
+                tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                    &self.args.id,
+                );
+            }
+            res
         } else {
             let err = Command::new(&self.config.executable)
                 .args(&args)
                 .debug_command()
                 .exec();
+            if nix::unistd::Uid::effective().is_root() {
+                tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                    &self.args.id,
+                );
+            }
             Err(crate::Error::Io(err))
         }
     }
@@ -384,6 +475,7 @@ mod tests {
             networks: vec![VmNetworkConfig {
                 iface_name: "tap0".into(),
                 mac_address: "02:00:00:00:00:01".into(),
+                mtu: None,
             }],
             volumes: vec![VmVolumeConfig::block("/data/disk1.raw", "raw", true)],
             uefi: VmUefiConfig {
@@ -393,6 +485,7 @@ mod tests {
             restore_handle: None,
             restore_source_id: None,
             user: Default::default(),
+            netns_dir: None,
         }
     }
 
@@ -472,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_filesystem_volumes_until_virtiofs_backend_exists() {
+    fn builds_cli_args_for_virtiofs_filesystem_volume() {
         let config = vm_config();
         let mut request = run_request(false);
         request
@@ -480,19 +573,21 @@ mod tests {
             .push(VmVolumeConfig::filesystem("/shared/fs", "shared", false));
         let vm = CloudHypervisorVm::new(&config, request);
 
-        let err = vm
+        let args = vm
             .build_cli_args(&BootDisk {
                 path: "/var/lib/tugboat/vm-01.raw".into(),
                 format: VmDiskImageFormat::Raw,
             })
-            .unwrap_err();
+            .expect("virtiofs filesystem volume should be supported");
 
-        match err {
-            crate::Error::ActionFailed(message) => {
-                assert!(message.contains("filesystem volumes are not supported"));
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
+        let mem_idx = args
+            .iter()
+            .position(|a| a == "--memory")
+            .expect("--memory flag");
+        assert!(args[mem_idx + 1].contains("shared=on"));
+        let fs_idx = args.iter().position(|a| a == "--fs").expect("--fs flag");
+        assert!(args[fs_idx + 1].starts_with("tag=shared,socket="));
+        assert!(args[fs_idx + 1].contains("num_queues=1,queue_size=512"));
     }
 
     #[tokio::test]

@@ -413,11 +413,10 @@ async fn networkclass_supports_crud_and_status_updates() -> Result<(), DynError>
         &client,
         &ctx.base_url,
         "/api/v1/namespaces/test-ns/networkclasses",
-        &networkclass_manifest("test-ns", "tenant-net", "10.42.0.0/24", "bridge"),
+        &networkclass_manifest("test-ns", "tenant-net", "10.42.0.0/24"),
     )
     .await?;
-    assert_eq!(created["spec"]["subnet"], "10.42.0.0/24");
-    assert_eq!(created["spec"]["cniPlugin"], "bridge");
+    assert_eq!(created["spec"]["bridge"]["subnet"], "10.42.0.0/24");
 
     let fetched = get_json(
         &client,
@@ -650,7 +649,7 @@ fn pvc_manifest(namespace: &str, name: &str) -> Value {
     })
 }
 
-fn networkclass_manifest(namespace: &str, name: &str, subnet: &str, cni_plugin: &str) -> Value {
+fn networkclass_manifest(namespace: &str, name: &str, subnet: &str) -> Value {
     json!({
         "apiVersion": "v1",
         "kind": "NetworkClass",
@@ -659,11 +658,12 @@ fn networkclass_manifest(namespace: &str, name: &str, subnet: &str, cni_plugin: 
             "namespace": namespace
         },
         "spec": {
-            "subnet": subnet,
-            "routes": [],
-            "internetAccess": true,
-            "clusterNetwork": false,
-            "cniPlugin": cni_plugin
+            "bridge": {
+                "subnet": subnet,
+                "routes": [],
+                "isGateway": true,
+                "ipMasquerade": true
+            }
         }
     })
 }

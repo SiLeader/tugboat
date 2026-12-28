@@ -57,6 +57,7 @@ pub async fn snapshot_create(config: QemuVmConfig, args: SnapshotCreateArgs) -> 
     req.validate()
         .map_err(|e| crate::Error::Validation(e.to_string()))?;
     validate_safe_id(&req.ship_id, "vm id")?;
+    ensure_no_active_virtiofs(&req.ship_id)?;
     ensure_internal_snapshots_supported(&config, &req.ship_id)?;
 
     let handle = derive_snapshot_handle(&req.ship_id);
@@ -104,6 +105,7 @@ pub async fn snapshot_restore(
     req.validate()
         .map_err(|e| crate::Error::Validation(e.to_string()))?;
     validate_safe_id(&req.ship_id, "vm id")?;
+    ensure_no_active_virtiofs(&req.ship_id)?;
     ensure_internal_snapshots_supported(&config, &req.ship_id)?;
 
     let hmp = format!("loadvm {}", req.handle);
@@ -189,6 +191,15 @@ fn read_boot_disk_state(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(crate::Error::Io(e)),
     }
+}
+
+fn ensure_no_active_virtiofs(ship_id: &str) -> crate::Result<()> {
+    if tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::is_active_for_ship(ship_id) {
+        return Err(crate::Error::ActionFailed(format!(
+            "internal QEMU snapshots (savevm/loadvm) are not supported while virtiofs volumes are attached to VM '{ship_id}'"
+        )));
+    }
+    Ok(())
 }
 
 fn ensure_internal_snapshots_supported(config: &QemuVmConfig, ship_id: &str) -> crate::Result<()> {

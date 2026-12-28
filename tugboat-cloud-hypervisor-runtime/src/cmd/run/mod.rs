@@ -16,7 +16,8 @@ use crate::CloudHypervisorVmConfig;
 use clap::Parser;
 use tugboat_runtime_common::config::load_config;
 use tugboat_runtime_common::pre::{
-    create_and_enter_to_network_namespace, daemonize, enter_mount_namespace,
+    create_and_enter_to_network_namespace_in, daemonize_with_pid_file, enter_mount_namespace,
+    runtime_pid_path,
 };
 use tugboat_vm_runtime_interface::run::VmRunRequest;
 
@@ -26,16 +27,19 @@ pub(crate) struct StartArgs {
     config: String,
 }
 
-pub(crate) fn prepare(args: &StartArgs) -> Result<(), crate::Error> {
+pub(crate) fn prepare(args: &StartArgs) -> Result<VmRunRequest, crate::Error> {
     let config = load_config::<VmRunRequest>(args.config.clone())?;
     enter_mount_namespace(&config.id)?;
-    create_and_enter_to_network_namespace(&config.id)?;
-    daemonize()?;
-    Ok(())
+    create_and_enter_to_network_namespace_in(&config.id, config.netns_dir.as_deref())?;
+    let pid_file = runtime_pid_path(&config.id)?;
+    daemonize_with_pid_file(Some(&pid_file))?;
+    Ok(config)
 }
 
-pub(crate) async fn run(vm: CloudHypervisorVmConfig, args: StartArgs) -> Result<(), crate::Error> {
-    let config = load_config::<VmRunRequest>(args.config)?;
+pub(crate) async fn run(
+    vm: CloudHypervisorVmConfig,
+    config: VmRunRequest,
+) -> Result<(), crate::Error> {
     crate::execute::run(vm, config).await?;
     Ok(())
 }

@@ -31,4 +31,6 @@ message VolumeSnapshotClassSpec {
   string deletion_policy = 2;
   map<string, string> parameters = 3;
   core.v1.SecretReference snapshotter_secret_ref = 4;
+  core.v1.SecretReference list_secret_ref = 5;
+  core.v1.SecretReference deletion_secret_ref = 6;
 }

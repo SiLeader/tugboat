@@ -74,6 +74,8 @@ pub(crate) struct CsiConfig {
     pub publish_dir: String,
     #[serde(default)]
     pub drivers: HashMap<String, String>,
+    #[serde(default)]
+    pub registration_dir: Option<String>,
     #[serde(default = "default_csi_socket_connect_timeout_seconds")]
     pub socket_connect_timeout_seconds: u64,
     #[serde(default = "default_csi_rpc_timeout_seconds")]

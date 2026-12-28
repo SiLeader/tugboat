@@ -32,6 +32,7 @@ fn main() {
         ".tugboat.authorization.v1",
         ".tugboat.core.v1",
         ".tugboat.snapshot.v1",
+        ".tugboat.storage.v1",
         ".tugboat.coordination.v1",
         ".tugboat.meta.v1.ObjectMeta",
         ".tugboat.meta.v1.ObjectReference",
@@ -94,6 +95,10 @@ fn main() {
                 "proto/snapshot/v1/volume_snapshot.proto",
                 "proto/snapshot/v1/volume_snapshot_content.proto",
                 "proto/snapshot/v1/volume_snapshot_class.proto",
+                // storage/v1
+                "proto/storage/v1/csi_driver.proto",
+                "proto/storage/v1/csi_node.proto",
+                "proto/storage/v1/volume_attachment.proto",
                 // meta/v1
                 "proto/meta/v1/object_meta.proto",
                 "proto/meta/v1/object_reference.proto",

@@ -154,28 +154,16 @@ impl ShipReconciler {
             .map(|s| s.to_string())
             .unwrap_or_else(|| "default".to_string());
 
-        if let Some(spec) = ship.as_ref().and_then(|s| s.spec.as_ref()) {
-            match self.get_related_network_classes(&namespace, spec).await {
-                Ok(network_classes) => {
-                    let networks = self.cni.create_network_configs(ship_id, network_classes);
-                    if let Err(err) = self.cni.del(ship_id, networks).await {
-                        warn!(
-                            "Failed to tear down CNI networks for ship '{}' during add cleanup: {}",
-                            ship_id, err
-                        );
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        "Failed to resolve network classes for ship '{}' during add cleanup: {}",
-                        ship_id, err
-                    );
-                }
-            }
-        }
-
+        // Stop/delete the VM runtime FIRST before tearing down CNI networks.
         let mut runtime_published_volumes =
             self.runtime_operator.delete(ship_id.to_string()).await?;
+
+        if let Err(err) = self.cni.del_all_for_ship(ship_id).await {
+            warn!(
+                "Failed to tear down CNI networks for ship '{}' during add cleanup: {}",
+                ship_id, err
+            );
+        }
 
         let controller_publish_secrets = self
             .controller_publish_secret_map(

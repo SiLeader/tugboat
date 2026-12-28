@@ -77,4 +77,5 @@ message CsiPersistentVolumeSource {
   map<string, string> volume_attributes = 10;
   repeated string mount_options = 11;
   SecretReference controller_create_secret_ref = 12;
+  SecretReference controller_delete_secret_ref = 13;
 }

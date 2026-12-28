@@ -23,19 +23,24 @@ use tugboat_resource_store::{ContentData, PutRequest};
 use tugboat_resources::ShipMigrationExt;
 use tugboat_resources::manifests::core::v1::{
     ClusterNetworkClass, NetworkClass, Node, NodeSpec, PersistentVolume, PersistentVolumeClaim,
-    RuntimeClass, Ship, ShipClass,
+    RuntimeClass, Ship, ShipClass, StorageClass,
 };
+use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
 use tugboat_scheduler::framework::{Framework, SchedulingContext};
 use tugboat_scheduler::plugins::{create_filter_plugin, create_score_plugin};
 use utoipa::ToSchema;
 
 const READ_WRITE_MANY: &str = "ReadWriteMany";
-const DRAIN_FILTER_PLUGINS: [&str; 5] = [
+const DRAIN_FILTER_PLUGINS: [&str; 9] = [
     "Unschedulable",
     "NetworkFit",
     "TaintToleration",
     "ResourceFit",
+    "RuntimeClassFit",
     "StorageFit",
+    "VolumeTopology",
+    "CsiDriverFit",
+    "NodeVolumeLimits",
 ];
 const DRAIN_SCORE_PLUGINS: [&str; 2] = ["TaintToleration", "LeastAllocated"];
 #[derive(Serialize, ToSchema)]
@@ -64,6 +69,10 @@ struct DrainPlanningResources {
     runtime_classes: Vec<RuntimeClass>,
     persistent_volume_claims: Vec<PersistentVolumeClaim>,
     persistent_volumes: Vec<PersistentVolume>,
+    storage_classes: Vec<StorageClass>,
+    csi_nodes: Vec<CsiNode>,
+    csi_drivers: Vec<CsiDriver>,
+    volume_attachments: Vec<VolumeAttachment>,
 }
 
 struct PlannedMigration {
@@ -429,8 +438,15 @@ fn plan_node_drain(
             continue;
         };
 
+        let mut migrating_ship = ship.clone();
+        if !resources.runtime_classes.is_empty() {
+            migrating_ship
+                .spec
+                .get_or_insert_with(Default::default)
+                .target_node_name = Some("__drain__".to_string());
+        }
         let ctx = SchedulingContext {
-            ship: ship.clone(),
+            ship: migrating_ship,
             ship_class: ship_class.clone(),
             all_cluster_network_classes: resources.cluster_network_classes.clone(),
             all_network_classes: resources.network_classes.clone(),
@@ -440,7 +456,10 @@ fn plan_node_drain(
             all_ship_classes: resources.ship_classes.clone(),
             all_persistent_volume_claims: resources.persistent_volume_claims.clone(),
             all_persistent_volumes: resources.persistent_volumes.clone(),
-            all_storage_classes: Vec::new(),
+            all_storage_classes: resources.storage_classes.clone(),
+            all_csi_nodes: resources.csi_nodes.clone(),
+            all_csi_drivers: resources.csi_drivers.clone(),
+            all_volume_attachments: resources.volume_attachments.clone(),
         };
 
         let Some(selected_node) = framework.schedule(&ctx, &resources.nodes) else {
@@ -539,14 +558,25 @@ fn ensure_ship_supports_migration_storage(
         return Ok(());
     };
 
+    let mut claim_names: Vec<&str> = Vec::new();
+    for claim_ref in &spec.volume_claim_ref {
+        if !claim_ref.name.is_empty() && !claim_names.contains(&claim_ref.name.as_str()) {
+            claim_names.push(claim_ref.name.as_str());
+        }
+    }
     for volume in &spec.volumes {
-        let Some(pvc_source) = volume.persistent_volume_claim.as_ref() else {
-            continue;
-        };
+        if let Some(pvc_source) = volume.persistent_volume_claim.as_ref()
+            && !pvc_source.claim_name.is_empty()
+            && !claim_names.contains(&pvc_source.claim_name.as_str())
+        {
+            claim_names.push(pvc_source.claim_name.as_str());
+        }
+    }
 
+    for claim_name in claim_names {
         let Some(pvc) = resources.persistent_volume_claims.iter().find(|pvc| {
             let meta = pvc.object_meta.as_ref();
-            meta.and_then(|item| item.name.as_deref()) == Some(pvc_source.claim_name.as_str())
+            meta.and_then(|item| item.name.as_deref()) == Some(claim_name)
                 && meta.and_then(|item| item.namespace.as_deref()) == Some(namespace)
         }) else {
             continue;
@@ -674,9 +704,41 @@ async fn load_drain_resources(
             .into_iter()
             .map(|item| item.apply_revision())
             .collect(),
+        storage_classes: operator
+            .store
+            .list::<StorageClass>(None, None)
+            .await
+            .map_err(Box::<StatusResponse>::from)?
+            .into_iter()
+            .map(|item| item.apply_revision())
+            .collect(),
         runtime_classes: operator
             .store
             .list::<RuntimeClass>(None, None)
+            .await
+            .map_err(Box::<StatusResponse>::from)?
+            .into_iter()
+            .map(|item| item.apply_revision())
+            .collect(),
+        csi_nodes: operator
+            .store
+            .list::<CsiNode>(None, None)
+            .await
+            .map_err(Box::<StatusResponse>::from)?
+            .into_iter()
+            .map(|item| item.apply_revision())
+            .collect(),
+        csi_drivers: operator
+            .store
+            .list::<CsiDriver>(None, None)
+            .await
+            .map_err(Box::<StatusResponse>::from)?
+            .into_iter()
+            .map(|item| item.apply_revision())
+            .collect(),
+        volume_attachments: operator
+            .store
+            .list::<VolumeAttachment>(None, None)
             .await
             .map_err(Box::<StatusResponse>::from)?
             .into_iter()
@@ -893,6 +955,10 @@ mod tests {
             runtime_classes: Vec::new(),
             persistent_volume_claims: vec![pvc],
             persistent_volumes: vec![pv],
+            storage_classes: Vec::new(),
+            csi_nodes: Vec::new(),
+            csi_drivers: Vec::new(),
+            volume_attachments: Vec::new(),
         };
 
         let plan = plan_node_drain("node-a", &resources, &build_drain_framework());
@@ -954,5 +1020,54 @@ mod tests {
                 .and_then(|meta| meta.generation),
             Some(5)
         );
+    }
+
+    #[test]
+    fn drain_plan_respects_runtime_class_live_migration_when_configured() {
+        let mut node_no_mig = node("node-b", 8, 8 * 1024 * 1024 * 1024, false);
+        node_no_mig.object_meta.as_mut().unwrap().labels.insert(
+            tugboat_resources::NODE_RUNTIME_CLASS_LABEL_KEY.to_string(),
+            "no-mig".to_string(),
+        );
+        let mut node_mig = node("node-c", 8, 8 * 1024 * 1024 * 1024, false);
+        node_mig.object_meta.as_mut().unwrap().labels.insert(
+            tugboat_resources::NODE_RUNTIME_CLASS_LABEL_KEY.to_string(),
+            "mig".to_string(),
+        );
+
+        let rc = |name: &str, live_migration: bool| RuntimeClass {
+            object_meta: Some(ObjectMeta {
+                name: Some(name.to_string()),
+                ..Default::default()
+            }),
+            spec: Some(tugboat_resources::manifests::core::v1::RuntimeClassSpec {
+                live_migration,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let resources = DrainPlanningResources {
+            nodes: vec![
+                node("node-a", 8, 8 * 1024 * 1024 * 1024, true),
+                node_no_mig,
+                node_mig,
+            ],
+            ships: vec![ship("ship-a", "node-a", "small")],
+            ship_classes: vec![ship_class("small", 1, "1Gi")],
+            network_classes: Vec::new(),
+            cluster_network_classes: Vec::new(),
+            runtime_classes: vec![rc("no-mig", false), rc("mig", true)],
+            persistent_volume_claims: Vec::new(),
+            persistent_volumes: Vec::new(),
+            storage_classes: Vec::new(),
+            csi_nodes: Vec::new(),
+            csi_drivers: Vec::new(),
+            volume_attachments: Vec::new(),
+        };
+
+        let plan = plan_node_drain("node-a", &resources, &build_drain_framework());
+        assert_eq!(plan.started.len(), 1);
+        assert_eq!(plan.started[0].target_node_name, "node-c");
     }
 }

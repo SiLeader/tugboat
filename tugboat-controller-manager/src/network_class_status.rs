@@ -98,8 +98,31 @@ fn build_network_class_status(
     nodes: &[Node],
 ) -> NetworkClassStatus {
     let timestamp = Some(Time::now());
-    let required_plugins = match required_plugins(spec) {
-        Ok(required_plugins) => required_plugins,
+    let Some(spec) = spec else {
+        let reason = "NetworkClass spec is missing.".to_string();
+        return NetworkClassStatus {
+            conditions: vec![
+                NetworkClassCondition {
+                    r#type: "Accepted".to_string(),
+                    status: "False".to_string(),
+                    message: reason.clone(),
+                    timestamp,
+                },
+                NetworkClassCondition {
+                    r#type: "Ready".to_string(),
+                    status: "False".to_string(),
+                    message: reason,
+                    timestamp,
+                },
+            ],
+            ready_nodes: Vec::new(),
+            nodes_status: Vec::new(),
+            required_plugins: Vec::new(),
+        };
+    };
+
+    let required_plugins = match tugboat_resources::cni::extract_required_plugins(spec, None) {
+        Ok(plugins) => plugins,
         Err(reason) => {
             return NetworkClassStatus {
                 conditions: vec![
@@ -118,11 +141,12 @@ fn build_network_class_status(
                 ],
                 ready_nodes: Vec::new(),
                 nodes_status: Vec::new(),
+                required_plugins: Vec::new(),
             };
         }
     };
 
-    let nodes_status = build_nodes_status(nodes, &required_plugins);
+    let nodes_status = build_nodes_status(nodes, spec, &required_plugins);
 
     let ready_nodes = nodes_status
         .iter()
@@ -137,14 +161,13 @@ fn build_network_class_status(
 
     let ready_message = if ready_nodes.is_empty() {
         format!(
-            "No node currently advertises the required CNI plugins: {}.",
+            "No node currently satisfies the required CNI plugins/networks ({}).",
             required_plugins.join(", ")
         )
     } else {
         format!(
-            "{} node(s) advertise the required CNI plugins: {}.",
-            ready_nodes.len(),
-            ready_nodes.join(", ")
+            "{} node(s) satisfy the required CNI configuration.",
+            ready_nodes.len()
         )
     };
 
@@ -153,10 +176,7 @@ fn build_network_class_status(
             NetworkClassCondition {
                 r#type: "Accepted".to_string(),
                 status: "True".to_string(),
-                message: format!(
-                    "NetworkClass uses supported cniPlugin '{}'.",
-                    normalized_plugin(spec.expect("spec checked above"))
-                ),
+                message: "NetworkClass configuration is valid.".to_string(),
                 timestamp,
             },
             NetworkClassCondition {
@@ -172,12 +192,14 @@ fn build_network_class_status(
         ],
         ready_nodes,
         nodes_status,
+        required_plugins,
     }
 }
 
 fn build_nodes_status(
     nodes: &[Node],
-    required_plugins: &[&str],
+    spec: &NetworkClassSpec,
+    base_required_plugins: &[String],
 ) -> Vec<NetworkClassNodePluginStatus> {
     nodes
         .iter()
@@ -193,7 +215,28 @@ fn build_nodes_status(
                 .map(|status| status.cni_plugins.as_slice())
                 .unwrap_or(&[]);
 
-            let plugins = required_plugins
+            let node_plugins =
+                match tugboat_resources::cni::extract_required_plugins(spec, Some(node)) {
+                    Ok(plugins) => plugins,
+                    Err(reason) => {
+                        return Some(NetworkClassNodePluginStatus {
+                            node_name,
+                            plugins: vec![NodeCniPluginStatus {
+                                name: "existing-network".to_string(),
+                                ready: Some(false),
+                                message: reason,
+                            }],
+                        });
+                    }
+                };
+
+            let required = if node_plugins.is_empty() {
+                base_required_plugins
+            } else {
+                node_plugins.as_slice()
+            };
+
+            let plugins = required
                 .iter()
                 .map(|plugin| {
                     statuses
@@ -201,7 +244,7 @@ fn build_nodes_status(
                         .find(|status| status.name == *plugin)
                         .cloned()
                         .unwrap_or_else(|| NodeCniPluginStatus {
-                            name: (*plugin).to_string(),
+                            name: plugin.clone(),
                             ready: Some(false),
                             message: format!(
                                 "Node does not advertise required CNI plugin '{}'.",
@@ -216,171 +259,114 @@ fn build_nodes_status(
         .collect()
 }
 
-fn required_plugins(spec: Option<&NetworkClassSpec>) -> Result<Vec<&'static str>, String> {
-    let Some(spec) = spec else {
-        return Err("NetworkClass spec is missing.".to_string());
-    };
-
-    let plugin = normalized_plugin(spec);
-    if plugin.eq_ignore_ascii_case("bridge") {
-        Ok(vec!["bridge", "loopback"])
-    } else if plugin.eq_ignore_ascii_case("flannel") {
-        let mut plugins = vec!["bridge", "flannel", "loopback"];
-        if spec
-            .flannel
-            .as_ref()
-            .and_then(|flannel| flannel.port_mappings)
-            .unwrap_or(false)
-        {
-            plugins.push("portmap");
-        }
-        Ok(plugins)
-    } else {
-        Err(format!(
-            "Unsupported cniPlugin '{}'. Supported values are bridge and flannel.",
-            plugin
-        ))
-    }
-}
-
-fn normalized_plugin(spec: &NetworkClassSpec) -> &str {
-    let plugin = spec.cni_plugin.trim();
-    if plugin.is_empty() { "bridge" } else { plugin }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tugboat_resources::manifests::core::v1::{FlannelNetworkClass, NodeStatus};
+    use tugboat_resources::manifests::core::v1::{
+        BridgeNetworkSpec, NodeCniNetworkStatus, NodeStatus,
+    };
     use tugboat_resources::manifests::meta::v1::ObjectMeta;
 
     #[test]
-    fn default_network_class_is_ready_when_node_has_bridge_and_loopback() {
-        let status = build_network_class_status(
-            Some(&NetworkClassSpec::default()),
-            &[node_with_plugins(&[("bridge", true), ("loopback", true)])],
-        );
-
-        assert_eq!(status.conditions[0].status, "True");
-        assert_eq!(status.conditions[1].status, "True");
-        assert_eq!(status.ready_nodes, vec!["node-a".to_string()]);
-    }
-
-    #[test]
-    fn flannel_network_class_requires_portmap_when_requested() {
+    fn bridge_network_class_is_ready_when_node_has_required_plugins() {
         let status = build_network_class_status(
             Some(&NetworkClassSpec {
-                cni_plugin: "flannel".to_string(),
-                flannel: Some(FlannelNetworkClass {
-                    port_mappings: Some(true),
+                bridge: Some(BridgeNetworkSpec {
+                    subnet: "10.42.0.0/24".to_string(),
                     ..Default::default()
                 }),
                 ..Default::default()
             }),
             &[node_with_plugins(&[
                 ("bridge", true),
+                ("host-local", true),
                 ("loopback", true),
-                ("flannel", true),
             ])],
         );
 
-        assert_eq!(status.conditions[1].status, "False");
-        assert!(status.conditions[1].message.contains("portmap"));
+        assert_eq!(status.conditions[0].status, "True");
+        assert_eq!(status.conditions[1].status, "True");
+        assert_eq!(status.ready_nodes, vec!["node-a".to_string()]);
+        assert_eq!(
+            status.required_plugins,
+            vec!["bridge", "host-local", "loopback"]
+        );
     }
 
     #[test]
-    fn unsupported_plugin_is_rejected() {
+    fn raw_cni_config_extracts_delegate_and_ipam_plugins() {
         let status = build_network_class_status(
             Some(&NetworkClassSpec {
-                cni_plugin: "cilium".to_string(),
+                cni_config: Some(
+                    r#"{"cniVersion":"1.0.0","name":"flannel-net","plugins":[{"type":"flannel","delegate":{"type":"bridge","ipam":{"type":"host-local"}}},{"type":"portmap"}]}"#.to_string(),
+                ),
                 ..Default::default()
             }),
-            &[],
+            &[node_with_plugins(&[
+                ("bridge", true),
+                ("loopback", true),
+                ("flannel", true),
+                ("host-local", true),
+            ])],
         );
+
+        assert_eq!(status.conditions[0].status, "True");
+        assert_eq!(status.conditions[1].status, "False");
+        assert!(status.required_plugins.contains(&"portmap".to_string()));
+        assert!(status.required_plugins.contains(&"host-local".to_string()));
+    }
+
+    #[test]
+    fn missing_source_is_rejected() {
+        let status = build_network_class_status(Some(&NetworkClassSpec::default()), &[]);
 
         assert_eq!(status.conditions[0].status, "False");
-        assert!(status.conditions[0].message.contains("Unsupported"));
+        assert_eq!(status.conditions[1].status, "False");
     }
 
     #[test]
-    fn flannel_plugin_name_is_case_insensitive() {
-        let status = build_network_class_status(
-            Some(&NetworkClassSpec {
-                cni_plugin: "FlAnNeL".to_string(),
+    fn existing_network_checks_node_advertised_cni_networks() {
+        let node = Node {
+            object_meta: Some(ObjectMeta {
+                name: Some("node-a".to_string()),
                 ..Default::default()
             }),
-            &[node_with_plugins(&[
-                ("bridge", true),
-                ("loopback", true),
-                ("flannel", true),
-            ])],
+            status: Some(NodeStatus {
+                cni_plugins: vec![
+                    NodeCniPluginStatus {
+                        name: "loopback".to_string(),
+                        ready: Some(true),
+                        ..Default::default()
+                    },
+                    NodeCniPluginStatus {
+                        name: "calico".to_string(),
+                        ready: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                cni_networks: vec![NodeCniNetworkStatus {
+                    name: "k8s-pod-network".to_string(),
+                    file_name: "10-calico.conflist".to_string(),
+                    cni_version: "0.3.1".to_string(),
+                    plugins: vec!["calico".to_string()],
+                    ready: true,
+                    message: String::new(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let status = build_network_class_status(
+            Some(&NetworkClassSpec {
+                existing_network: Some("k8s-pod-network".to_string()),
+                ..Default::default()
+            }),
+            &[node],
         );
 
         assert_eq!(status.conditions[0].status, "True");
         assert_eq!(status.conditions[1].status, "True");
-    }
-
-    #[test]
-    fn status_contains_per_node_plugin_details() {
-        let status = build_network_class_status(
-            Some(&NetworkClassSpec {
-                cni_plugin: "flannel".to_string(),
-                flannel: Some(FlannelNetworkClass {
-                    port_mappings: Some(true),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-            &[
-                node_with_plugins(&[
-                    ("bridge", true),
-                    ("loopback", true),
-                    ("flannel", true),
-                    ("portmap", true),
-                ]),
-                Node {
-                    object_meta: Some(ObjectMeta {
-                        name: Some("node-b".to_string()),
-                        ..Default::default()
-                    }),
-                    status: Some(NodeStatus {
-                        cni_plugins: vec![
-                            NodeCniPluginStatus {
-                                name: "bridge".to_string(),
-                                ready: Some(true),
-                                ..Default::default()
-                            },
-                            NodeCniPluginStatus {
-                                name: "loopback".to_string(),
-                                ready: Some(true),
-                                ..Default::default()
-                            },
-                            NodeCniPluginStatus {
-                                name: "flannel".to_string(),
-                                ready: Some(false),
-                                message: "missing subnet file".to_string(),
-                            },
-                        ],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            ],
-        );
-
-        assert_eq!(status.nodes_status.len(), 2);
         assert_eq!(status.ready_nodes, vec!["node-a".to_string()]);
-
-        let node_b = status
-            .nodes_status
-            .iter()
-            .find(|node| node.node_name == "node-b")
-            .expect("node-b status must exist");
-        assert!(node_b.plugins.iter().any(|plugin| {
-            plugin.name == "portmap"
-                && plugin.ready == Some(false)
-                && plugin.message.contains("does not advertise")
-        }));
     }
 
     fn node_with_plugins(plugins: &[(&str, bool)]) -> Node {

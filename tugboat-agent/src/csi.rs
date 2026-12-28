@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(crate) mod discovery;
 pub(crate) mod state_manager;
 pub(crate) mod types;
 
@@ -19,22 +20,56 @@ pub(crate) mod types;
 mod tests_failure_scenarios;
 
 use crate::mountns;
-use nix::sched::{CloneFlags, setns};
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
-use std::fs::{OpenOptions, create_dir_all, read_dir, remove_dir, remove_file};
+use std::fs::{create_dir_all, read_dir, remove_dir, remove_file};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::time::{Duration, sleep};
 use tugboat_csi_operator::{
-    ControllerCapability, CsiAccessMode, CsiAccessType, NodeCapability, NodeVolumeStats,
-    TugboatCsiOperator,
+    CsiAccessMode, CsiAccessType, NodeCapability, NodeVolumeStats, TugboatCsiOperator,
 };
 use tugboat_resources::manifests::core::v1::{
     CsiPersistentVolumeSource, PersistentVolumeClaimSpec, PersistentVolumeSpec,
 };
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobalStagingRecord {
+    driver: String,
+    volume_id: String,
+    staging_target_path: String,
+    /// WAL phase: "Staging" | "Staged" | "Unstaging"
+    #[serde(default)]
+    phase: String,
+    #[serde(default)]
+    access_type: Option<String>,
+    #[serde(default)]
+    access_mode: Option<String>,
+    #[serde(default)]
+    fs_type: Option<String>,
+    #[serde(default)]
+    mount_flags: Vec<String>,
+    #[serde(default)]
+    ships: BTreeSet<String>,
+}
+
+fn sha256_hex(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn global_volume_key(driver: &str, volume_id: &str) -> String {
+    format!("{}/{}", sha256_hex(driver), sha256_hex(volume_id))
+}
 
 pub(crate) use types::{
     ACCESS_MODE_PRIORITY, CsiDrivers, CsiError, PublishedAccessType, PublishedVolume,
@@ -93,7 +128,7 @@ impl CsiWrapper {
             access_type,
             mount_namespace_path: mountns::path_for_ship(ship_id).display().to_string(),
             staging_target_path: requires_staging
-                .then(|| self.staging_target_path(ship_id, volume_alias)),
+                .then(|| self.staging_target_path(&source.driver, &source.volume_handle)),
             controller_published: false,
             pvc_name: Some(pvc_name.to_string()),
         })
@@ -152,6 +187,7 @@ impl CsiWrapper {
         claim: &PersistentVolumeClaimSpec,
         source: &CsiPersistentVolumeSource,
         secrets: &ResolvedCsiSecrets,
+        publish_context: HashMap<String, String>,
     ) -> Result<PublishedVolume, CsiError> {
         let Some(uds_path) = self.drivers.get(&source.driver) else {
             return Err(CsiError::DriverNotFound(source.driver.clone()));
@@ -183,20 +219,8 @@ impl CsiWrapper {
         };
         let volume_context = source.volume_attributes.clone();
         let requires_staging = node_capabilities.contains(&NodeCapability::StageUnstageVolume);
-        let controller_capabilities = self
-            .retry_csi_operation("load controller capabilities", &volume_id, || {
-                let operator = self.operator.clone();
-                let uds_path = uds_path.to_string();
-                async move {
-                    operator
-                        .controller_capabilities(&uds_path)
-                        .await
-                        .map_err(CsiError::from)
-                }
-            })
-            .await?;
         self.ensure_mount_namespace(ship_id)?;
-        let mut published = self.plan_published_volume(
+        let published = self.plan_published_volume(
             ship_id,
             volume_alias,
             pvc_name,
@@ -204,66 +228,78 @@ impl CsiWrapper {
             PublishedAccessType::from(access_type),
             requires_staging,
         )?;
-        let publish_context =
-            if controller_capabilities.contains(&ControllerCapability::PublishUnpublishVolume) {
-                published.controller_published = true;
-                self.retry_csi_operation("controller publish volume", &published.volume_id, || {
-                    let operator = self.operator.clone();
-                    let uds_path = uds_path.to_string();
-                    let volume_id = published.volume_id.clone();
-                    let node_name = node_name.to_string();
-                    let fs_type = fs_type.clone();
-                    let controller_publish_secrets = secrets.controller_publish.clone();
-                    let volume_context = volume_context.clone();
-                    async move {
-                        operator
-                            .controller_publish(
-                                &uds_path,
-                                volume_id,
-                                node_name,
-                                read_only,
-                                access_mode,
-                                access_type,
-                                fs_type,
-                                controller_publish_secrets,
-                                volume_context,
-                            )
-                            .await
-                            .map_err(CsiError::from)
-                    }
-                })
-                .await?
-            } else {
-                HashMap::new()
-            };
+        // ControllerPublishVolume is owned by VolumeAttachmentController in
+        // tugboat-controller-manager; callers pass `attachment_metadata` as `publish_context`.
         let mut staged = false;
         if let Some(staging_target_path) = &published.staging_target_path {
-            prepare_directory_path(staging_target_path)?;
-            let operator = self.operator.clone();
-            let uds_path = uds_path.to_string();
-            let uds_path_for_controller = uds_path.clone();
-            let volume_id = published.volume_id.clone();
-            let staging_target_path_for_rpc = staging_target_path.clone();
-            let mount_namespace_path = published.mount_namespace_path.clone();
-            let node_stage_secrets = secrets.node_stage.clone();
-            let fs_type = fs_type.clone();
-            let mount_flags = mount_flags.clone();
-            let volume_context = volume_context.clone();
-            let publish_context = publish_context.clone();
-            match self
-                .retry_csi_operation("stage volume", &published.volume_id, || {
-                    let operator = operator.clone();
-                    let uds_path = uds_path.clone();
-                    let volume_id = volume_id.clone();
-                    let staging_target_path_for_rpc = staging_target_path_for_rpc.clone();
-                    let mount_namespace_path = mount_namespace_path.clone();
-                    let node_stage_secrets = node_stage_secrets.clone();
-                    let fs_type = fs_type.clone();
-                    let mount_flags = mount_flags.clone();
-                    let volume_context = volume_context.clone();
-                    let publish_context = publish_context.clone();
-                    async move {
-                        run_in_mount_namespace(mount_namespace_path, move || async move {
+            let vol_key = global_volume_key(&published.driver, &published.volume_id);
+            let vol_lock = self.state_manager.volume_lock(&vol_key);
+            let _vol_guard = vol_lock.lock().await;
+            let state_file =
+                self.global_staging_state_path(&published.driver, &published.volume_id);
+            let existing = load_global_staging_record(&state_file)?;
+            let desired_access_type = format!("{access_type:?}");
+            let desired_access_mode = format!("{access_mode:?}");
+            let mut record = existing.unwrap_or_else(|| GlobalStagingRecord {
+                driver: published.driver.clone(),
+                volume_id: published.volume_id.clone(),
+                staging_target_path: staging_target_path.clone(),
+                phase: "Staging".to_string(),
+                access_type: Some(desired_access_type.clone()),
+                access_mode: Some(desired_access_mode.clone()),
+                fs_type: fs_type.clone(),
+                mount_flags: mount_flags.clone(),
+                ships: BTreeSet::new(),
+            });
+            let needs_stage = record.ships.is_empty() || record.phase != "Staged";
+            if !needs_stage {
+                // Verify exact compatibility before reusing a globally staged mount.
+                let compat_ok = record.access_type.as_deref() == Some(desired_access_type.as_str())
+                    && record.access_mode.as_deref() == Some(desired_access_mode.as_str())
+                    && record.fs_type.as_deref() == fs_type.as_deref()
+                    && record.mount_flags == mount_flags;
+                if !compat_ok {
+                    return Err(CsiError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "volume '{}' is already staged with incompatible capabilities",
+                            published.volume_id
+                        ),
+                    )));
+                }
+            }
+            if needs_stage {
+                // Write WAL entry BEFORE invoking NodeStageVolume.
+                record.phase = "Staging".to_string();
+                record.staging_target_path = staging_target_path.clone();
+                record.access_type = Some(desired_access_type);
+                record.access_mode = Some(desired_access_mode);
+                record.fs_type = fs_type.clone();
+                record.mount_flags = mount_flags.clone();
+                state_manager::atomic_write_json(&state_file, &record)?;
+
+                prepare_directory_path(staging_target_path)?;
+                let operator = self.operator.clone();
+                let uds_path = uds_path.to_string();
+                let volume_id = published.volume_id.clone();
+                let staging_target_path_for_rpc = staging_target_path.clone();
+                let node_stage_secrets = secrets.node_stage.clone();
+                let fs_type = fs_type.clone();
+                let mount_flags = mount_flags.clone();
+                let volume_context = volume_context.clone();
+                let publish_context = publish_context.clone();
+                match self
+                    .retry_csi_operation("stage volume", &published.volume_id, || {
+                        let operator = operator.clone();
+                        let uds_path = uds_path.clone();
+                        let volume_id = volume_id.clone();
+                        let staging_target_path_for_rpc = staging_target_path_for_rpc.clone();
+                        let node_stage_secrets = node_stage_secrets.clone();
+                        let fs_type = fs_type.clone();
+                        let mount_flags = mount_flags.clone();
+                        let volume_context = volume_context.clone();
+                        let publish_context = publish_context.clone();
+                        async move {
                             operator
                                 .stage(
                                     &uds_path,
@@ -278,53 +314,31 @@ impl CsiWrapper {
                                     publish_context,
                                 )
                                 .await
-                        })
-                        .await
-                    }
-                })
-                .await
-            {
-                Ok(_) => {}
-                Err(err) => {
-                    let context = "controller-published volume after stage failure";
-                    if published.controller_published
-                        && let Err(rollback_err) = self
-                            .retry_csi_operation(
-                                "rollback controller unpublish after stage failure",
-                                &published.volume_id,
-                                || {
-                                    let operator = self.operator.clone();
-                                    let uds_path_for_controller = uds_path_for_controller.clone();
-                                    let volume_id = published.volume_id.clone();
-                                    let node_name = node_name.to_string();
-                                    let controller_publish_secrets =
-                                        secrets.controller_publish.clone();
-                                    async move {
-                                        operator
-                                            .controller_unpublish(
-                                                &uds_path_for_controller,
-                                                volume_id,
-                                                node_name,
-                                                controller_publish_secrets,
-                                            )
-                                            .await
-                                            .map_err(CsiError::from)
-                                    }
-                                },
+                                .map_err(CsiError::from)
+                        }
+                    })
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(err) => {
+                        // On ambiguous NodeStageVolume failure, attempt idempotent NodeUnstageVolume cleanup.
+                        let _ = self
+                            .operator
+                            .unstage(
+                                &uds_path,
+                                published.volume_id.clone(),
+                                staging_target_path.clone(),
                             )
-                            .await
-                    {
+                            .await;
                         let _ = cleanup_directory_path(staging_target_path);
-                        return Err(CsiError::RollbackFailed {
-                            context: context.to_string(),
-                            original: err.to_string(),
-                            rollback: rollback_err.to_string(),
-                        });
+                        let _ = state_manager::safe_remove_file(&state_file);
+                        return Err(err);
                     }
-                    let _ = cleanup_directory_path(staging_target_path);
-                    return Err(err);
                 }
             }
+            record.phase = "Staged".to_string();
+            record.ships.insert(ship_id.to_string());
+            state_manager::atomic_write_json(&state_file, &record)?;
             staged = true;
         }
         if let Err(err) = prepare_target_path(&published.target_path, published.access_type) {
@@ -352,7 +366,6 @@ impl CsiWrapper {
         let uds_path = uds_path.to_string();
         let volume_id = published.volume_id.clone();
         let target_path = published.target_path.clone();
-        let mount_namespace_path = published.mount_namespace_path.clone();
         let staging_target_path = published.staging_target_path.clone();
         let node_publish_secrets = secrets.node_publish.clone();
         let fs_type = fs_type.clone();
@@ -365,7 +378,6 @@ impl CsiWrapper {
                 let uds_path = uds_path.clone();
                 let volume_id = volume_id.clone();
                 let target_path = target_path.clone();
-                let mount_namespace_path = mount_namespace_path.clone();
                 let staging_target_path = staging_target_path.clone();
                 let node_publish_secrets = node_publish_secrets.clone();
                 let fs_type = fs_type.clone();
@@ -373,25 +385,23 @@ impl CsiWrapper {
                 let volume_context = volume_context.clone();
                 let publish_context = publish_context.clone();
                 async move {
-                    run_in_mount_namespace(mount_namespace_path, move || async move {
-                        operator
-                            .publish(
-                                &uds_path,
-                                volume_id,
-                                target_path,
-                                read_only,
-                                access_mode,
-                                access_type,
-                                fs_type,
-                                mount_flags,
-                                staging_target_path,
-                                node_publish_secrets,
-                                volume_context,
-                                publish_context,
-                            )
-                            .await
-                    })
-                    .await
+                    operator
+                        .publish(
+                            &uds_path,
+                            volume_id,
+                            target_path,
+                            read_only,
+                            access_mode,
+                            access_type,
+                            fs_type,
+                            mount_flags,
+                            staging_target_path,
+                            node_publish_secrets,
+                            volume_context,
+                            publish_context,
+                        )
+                        .await
+                        .map_err(CsiError::from)
                 }
             })
             .await
@@ -437,8 +447,8 @@ impl CsiWrapper {
     pub(crate) async fn unpublish(
         &self,
         volume: &PublishedVolume,
-        node_name: &str,
-        controller_publish_secrets: &HashMap<String, String>,
+        _node_name: &str,
+        _controller_publish_secrets: &HashMap<String, String>,
     ) -> Result<(), CsiError> {
         let Some(uds_path) = self.drivers.get(&volume.driver) else {
             return Err(CsiError::DriverNotFound(volume.driver.clone()));
@@ -448,7 +458,6 @@ impl CsiWrapper {
         let uds_path = uds_path.to_string();
         let volume_id = volume.volume_id.clone();
         let target_path = volume.target_path.clone();
-        let mount_namespace_path = volume.mount_namespace_path.clone();
         let uds_path_for_unpublish = uds_path.clone();
         match self
             .retry_csi_operation("unpublish volume", &volume.volume_id, || {
@@ -456,14 +465,11 @@ impl CsiWrapper {
                 let uds_path_for_unpublish = uds_path_for_unpublish.clone();
                 let volume_id = volume_id.clone();
                 let target_path = target_path.clone();
-                let mount_namespace_path = mount_namespace_path.clone();
                 async move {
-                    run_in_mount_namespace(mount_namespace_path, move || async move {
-                        operator
-                            .unpublish(&uds_path_for_unpublish, volume_id, target_path)
-                            .await
-                    })
-                    .await
+                    operator
+                        .unpublish(&uds_path_for_unpublish, volume_id, target_path)
+                        .await
+                        .map_err(CsiError::from)
                 }
             })
             .await
@@ -481,75 +487,67 @@ impl CsiWrapper {
 
         cleanup_target_path(&volume.target_path, volume.access_type)?;
         if let Some(staging_target_path) = &volume.staging_target_path {
-            let operator = self.operator.clone();
-            let uds_path = uds_path.clone();
-            let volume_id = volume.volume_id.clone();
-            let staging_target_path = staging_target_path.clone();
-            let staging_target_path_for_rpc = staging_target_path.clone();
-            let mount_namespace_path = volume.mount_namespace_path.clone();
-            match self
-                .retry_csi_operation("unstage volume", &volume.volume_id, || {
-                    let operator = operator.clone();
-                    let uds_path = uds_path.clone();
-                    let volume_id = volume_id.clone();
-                    let staging_target_path_for_rpc = staging_target_path_for_rpc.clone();
-                    let mount_namespace_path = mount_namespace_path.clone();
-                    async move {
-                        run_in_mount_namespace(mount_namespace_path, move || async move {
+            let vol_key = global_volume_key(&volume.driver, &volume.volume_id);
+            let vol_lock = self.state_manager.volume_lock(&vol_key);
+            let _vol_guard = vol_lock.lock().await;
+            let state_file = self.global_staging_state_path(&volume.driver, &volume.volume_id);
+            let ship_id_opt = volume.extract_ship_id().map(ToString::to_string);
+            let mut should_unstage = true;
+
+            if let Some(mut record) = load_global_staging_record(&state_file)? {
+                if let Some(ship_id) = ship_id_opt.as_deref() {
+                    record.ships.remove(ship_id);
+                }
+                if !record.ships.is_empty() {
+                    state_manager::atomic_write_json(&state_file, &record)?;
+                    should_unstage = false;
+                } else {
+                    record.phase = "Unstaging".to_string();
+                    state_manager::atomic_write_json(&state_file, &record)?;
+                }
+            }
+
+            if should_unstage {
+                let operator = self.operator.clone();
+                let uds_path = uds_path.clone();
+                let volume_id = volume.volume_id.clone();
+                let staging_target_path = staging_target_path.clone();
+                let staging_target_path_for_rpc = staging_target_path.clone();
+                match self
+                    .retry_csi_operation("unstage volume", &volume.volume_id, || {
+                        let operator = operator.clone();
+                        let uds_path = uds_path.clone();
+                        let volume_id = volume_id.clone();
+                        let staging_target_path_for_rpc = staging_target_path_for_rpc.clone();
+                        async move {
                             operator
                                 .unstage(&uds_path, volume_id, staging_target_path_for_rpc)
                                 .await
-                        })
-                        .await
+                                .map_err(CsiError::from)
+                        }
+                    })
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(CsiError::Driver(tugboat_csi_operator::Error::TargetPathNotFound)) => {
+                        tracing::warn!(
+                            "CSI reported staging path not found during unstage (volume_id='{}', staging_path='{}'); treating as idempotent cleanup",
+                            volume.volume_id,
+                            staging_target_path
+                        );
                     }
-                })
-                .await
-            {
-                Ok(()) => {}
-                Err(CsiError::Driver(tugboat_csi_operator::Error::TargetPathNotFound)) => {
-                    tracing::warn!(
-                        "CSI reported staging path not found during unstage (volume_id='{}', staging_path='{}'); treating as idempotent cleanup",
-                        volume.volume_id,
-                        staging_target_path
-                    );
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
+                cleanup_directory_path(staging_target_path)?;
+                let _ = state_manager::safe_remove_file(&state_file);
             }
-            cleanup_directory_path(staging_target_path)?;
-        }
-        if volume.controller_published {
-            match self
-                .retry_csi_operation("controller unpublish volume", &volume.volume_id, || {
-                    let operator = self.operator.clone();
-                    let uds_path = uds_path.to_string();
-                    let volume_id = volume.volume_id.clone();
-                    let node_name = node_name.to_string();
-                    let controller_publish_secrets = controller_publish_secrets.clone();
-                    async move {
-                        operator
-                            .controller_unpublish(
-                                &uds_path,
-                                volume_id,
-                                node_name,
-                                controller_publish_secrets,
-                            )
-                            .await
-                            .map_err(CsiError::from)
-                    }
-                })
-                .await
-            {
-                Ok(()) => {}
-                Err(CsiError::Driver(tugboat_csi_operator::Error::VolumeNotFound)) => {
-                    tracing::warn!(
-                        "CSI reported volume not found during controller unpublish (volume_id='{}', node='{}'); treating as idempotent cleanup",
-                        volume.volume_id,
-                        node_name
-                    );
-                }
-                Err(err) => return Err(err),
+            drop(_vol_guard);
+            drop(vol_lock);
+            if should_unstage {
+                self.state_manager.remove_volume_lock(&vol_key);
             }
         }
+        // ControllerUnpublishVolume is now owned by VolumeAttachmentController.
         self.remove_published_volume_state(volume).await?;
         Ok(())
     }
@@ -589,45 +587,51 @@ impl CsiWrapper {
             source.read_only,
         )?;
         let access_type = access_type_from_volume_mode(volume_spec.volume_mode.as_deref())?;
+        let vol_key = global_volume_key(&volume.driver, &volume.volume_id);
+        let vol_lock = self.state_manager.volume_lock(&vol_key);
+        let _vol_guard = vol_lock.lock().await;
         let operator = self.operator.clone();
         let uds_path = uds_path.to_string();
         let volume_id = volume.volume_id.clone();
         let volume_path = volume.target_path.clone();
         let staging_target_path = volume.staging_target_path.clone();
-        let mount_namespace_path = volume.mount_namespace_path.clone();
         let fs_type = filesystem_type(source, access_type);
+        let mount_flags = if matches!(access_type, CsiAccessType::Filesystem) {
+            secrets.mount_flags.clone()
+        } else {
+            Vec::new()
+        };
         let node_expand_secrets = secrets.node_expand.clone();
-        Ok(Some(
-            self.retry_csi_operation("expand volume", &volume.volume_id, || {
+        let expanded_bytes = self
+            .retry_csi_operation("expand volume", &volume.volume_id, || {
                 let operator = operator.clone();
                 let uds_path = uds_path.clone();
                 let volume_id = volume_id.clone();
                 let volume_path = volume_path.clone();
                 let staging_target_path = staging_target_path.clone();
-                let mount_namespace_path = mount_namespace_path.clone();
                 let fs_type = fs_type.clone();
+                let mount_flags = mount_flags.clone();
                 let node_expand_secrets = node_expand_secrets.clone();
                 async move {
-                    run_in_mount_namespace(mount_namespace_path, move || async move {
-                        operator
-                            .node_expand(
-                                &uds_path,
-                                volume_id,
-                                volume_path,
-                                capacity_bytes,
-                                staging_target_path,
-                                access_mode,
-                                access_type,
-                                fs_type,
-                                node_expand_secrets,
-                            )
-                            .await
-                    })
-                    .await
+                    operator
+                        .node_expand(
+                            &uds_path,
+                            volume_id,
+                            volume_path,
+                            capacity_bytes,
+                            staging_target_path,
+                            access_mode,
+                            access_type,
+                            fs_type,
+                            mount_flags,
+                            node_expand_secrets,
+                        )
+                        .await
+                        .map_err(CsiError::from)
                 }
             })
-            .await?,
-        ))
+            .await?;
+        Ok((expanded_bytes > 0).then_some(expanded_bytes))
     }
 
     pub(crate) async fn volume_stats(
@@ -658,7 +662,6 @@ impl CsiWrapper {
         let volume_id = volume.volume_id.clone();
         let volume_path = volume.target_path.clone();
         let staging_target_path = volume.staging_target_path.clone();
-        let mount_namespace_path = volume.mount_namespace_path.clone();
         Ok(Some(
             self.retry_csi_operation("fetch volume stats", &volume.volume_id, || {
                 let operator = operator.clone();
@@ -666,19 +669,11 @@ impl CsiWrapper {
                 let volume_id = volume_id.clone();
                 let volume_path = volume_path.clone();
                 let staging_target_path = staging_target_path.clone();
-                let mount_namespace_path = mount_namespace_path.clone();
                 async move {
-                    run_in_mount_namespace(mount_namespace_path, move || async move {
-                        operator
-                            .node_volume_stats(
-                                &uds_path,
-                                volume_id,
-                                volume_path,
-                                staging_target_path,
-                            )
-                            .await
-                    })
-                    .await
+                    operator
+                        .node_volume_stats(&uds_path, volume_id, volume_path, staging_target_path)
+                        .await
+                        .map_err(CsiError::from)
                 }
             })
             .await?,
@@ -772,13 +767,21 @@ impl CsiWrapper {
             .to_string()
     }
 
-    fn staging_target_path(&self, ship_id: &str, claim_name: &str) -> String {
+    fn staging_target_path(&self, driver: &str, volume_id: &str) -> String {
         self.publish_dir
-            .join(ship_id)
-            .join(".staging")
-            .join(claim_name)
+            .join("staging")
+            .join(sha256_hex(driver))
+            .join(sha256_hex(volume_id))
+            .join("mount")
             .display()
             .to_string()
+    }
+
+    fn global_staging_state_path(&self, driver: &str, volume_id: &str) -> PathBuf {
+        self.publish_dir
+            .join("global")
+            .join(sha256_hex(driver))
+            .join(format!("{}.json", sha256_hex(volume_id)))
     }
 
     async fn persist_published_volume(
@@ -852,7 +855,11 @@ impl CsiWrapper {
     fn looks_like_partially_published_volume(volume: &PublishedVolume) -> bool {
         let target_path = Path::new(&volume.target_path);
         let target_exists = match volume.access_type {
-            PublishedAccessType::Block => target_path.is_file(),
+            PublishedAccessType::Block => {
+                use std::os::unix::fs::FileTypeExt;
+                std::fs::metadata(target_path)
+                    .is_ok_and(|m| m.file_type().is_block_device() || m.is_file())
+            }
             PublishedAccessType::Filesystem => target_path.is_dir(),
         };
         if !target_exists {
@@ -909,80 +916,31 @@ fn is_retryable_csi_error(error: &CsiError) -> bool {
 }
 
 fn is_retryable_driver_error(error: &tugboat_csi_operator::Error) -> bool {
-    match error {
-        tugboat_csi_operator::Error::RpcTimeout
-        | tugboat_csi_operator::Error::SocketConnectionTimeout
-        | tugboat_csi_operator::Error::GrpcTransport(_) => true,
-        tugboat_csi_operator::Error::Grpc(status) => matches!(
-            status.code(),
-            tonic::Code::Cancelled
-                | tonic::Code::Unavailable
-                | tonic::Code::DeadlineExceeded
-                | tonic::Code::Aborted
-                | tonic::Code::ResourceExhausted
-                | tonic::Code::Unknown
-                | tonic::Code::Internal
-        ),
-        _ => false,
+    error.is_retryable()
+}
+
+fn load_global_staging_record(path: &Path) -> Result<Option<GlobalStagingRecord>, CsiError> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let record = serde_json::from_slice(&bytes)?;
+            Ok(Some(record))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CsiError::Io(err)),
     }
 }
 
-async fn run_in_mount_namespace<T, F, Fut>(
-    mount_namespace_path: String,
-    operation: F,
-) -> Result<T, CsiError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, tugboat_csi_operator::Error>> + 'static,
-{
-    tokio::task::spawn_blocking(move || -> Result<T, CsiError> {
-        let current_namespace = std::fs::File::open("/proc/self/ns/mnt")?;
-        let target_namespace = std::fs::File::open(&mount_namespace_path)?;
-        setns(&target_namespace, CloneFlags::CLONE_NEWNS)?;
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let result = runtime.block_on(operation()).map_err(CsiError::from);
-        let restore_result = setns(&current_namespace, CloneFlags::CLONE_NEWNS);
-        match (result, restore_result) {
-            (Ok(value), Ok(())) => Ok(value),
-            (Err(err), Ok(())) => Err(err),
-            (Ok(_), Err(err)) => Err(err.into()),
-            (Err(err), Err(restore_err)) => {
-                tracing::error!(
-                    "Failed to restore mount namespace after CSI operation failed: {restore_err}"
-                );
-                Err(err)
-            }
-        }
-    })
-    .await
-    .map_err(CsiError::from)?
-}
-
+/// Per CSI spec, for BOTH `Filesystem` and `Block` volumes, the CO must only create
+/// the parent directory of `target_path` (the plugin creates `target_path` itself).
 fn prepare_target_path(
     target_path: &str,
-    access_type: PublishedAccessType,
+    _access_type: PublishedAccessType,
 ) -> Result<(), CsiError> {
     let path = Path::new(target_path);
     let Some(parent) = path.parent() else {
         return Err(CsiError::TargetPathHasNoParent(target_path.to_string()));
     };
     create_dir_all(parent)?;
-    match access_type {
-        PublishedAccessType::Block => {
-            // Directly attempt the file operation instead of a separate is_dir() check
-            // to avoid a TOCTOU race between the check and the open.
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(path)?;
-        }
-        PublishedAccessType::Filesystem => prepare_directory_path(target_path)?,
-    }
     Ok(())
 }
 

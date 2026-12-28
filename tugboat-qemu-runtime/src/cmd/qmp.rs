@@ -32,7 +32,7 @@ pub(crate) async fn connect_qmp(
     let stream = timeout(QMP_CONNECT_TIMEOUT, QmpStreamTokio::open_uds(uds_path))
         .await
         .map_err(|_| crate::Error::Qmp("Timed out connecting to QMP socket".to_string()))?
-        .map_err(|e| crate::Error::Qmp(e.to_string()))?;
+        .map_err(crate::Error::Io)?;
 
     timeout(QMP_NEGOTIATE_TIMEOUT, stream.negotiate())
         .await

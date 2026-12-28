@@ -31,5 +31,5 @@ renew_interval_seconds = 10
 scheduling_interval_seconds = 1
 
 [scheduler.plugins]
-filter = ["NetworkFit", "TaintToleration", "RuntimeClassFit", "ResourceFit"]
+filter = ["NetworkFit", "TaintToleration", "RuntimeClassFit", "ResourceFit", "CsiDriverFit", "NodeVolumeLimits"]
 score = ["TaintToleration", "LeastAllocated"]

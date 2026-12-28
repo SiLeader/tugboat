@@ -88,29 +88,35 @@ struct Config {
 pub fn run() {
     let args = Args::parse();
     let result = (|| -> Result<()> {
-        match &args.subcommand {
-            SubCommand::Run(run_args) => run::prepare(run_args)?,
-            SubCommand::Create(create_args) => create::prepare(create_args)?,
-            _ => {}
-        }
-
         let config: Config = tugboat_runtime_common::config::load_component_toml_config(
             "tugboat-qemu-runtime",
             &args.config,
         )?;
         let Config { qemu } = config;
+
+        let prepared_request = match &args.subcommand {
+            SubCommand::Run(run_args) => Some(run::prepare(run_args)?),
+            SubCommand::Create(create_args) => Some(create::prepare(create_args)?),
+            _ => None,
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
 
         runtime.block_on(async move {
             match (args.subcommand, qemu) {
-                (SubCommand::Run(run_args), qemu) => run::run(qemu, run_args).await,
+                (SubCommand::Run(_), qemu) => {
+                    let req = prepared_request.expect("run prepare returns request");
+                    run::run(qemu, req).await
+                }
                 (SubCommand::Status(status_args), qemu) => status::status(qemu, status_args).await,
                 (SubCommand::MigrationStatus(status_args), qemu) => {
                     migration_status::status(qemu, status_args).await
                 }
-                (SubCommand::Create(create_args), qemu) => create::create(qemu, create_args).await,
+                (SubCommand::Create(_), qemu) => {
+                    let req = prepared_request.expect("create prepare returns request");
+                    create::create(qemu, req).await
+                }
                 (SubCommand::Hotplug(hotplug_args), qemu) => hotplug::run(qemu, hotplug_args).await,
                 (SubCommand::Migrate(migrate_args), qemu) => {
                     migrate::migrate(qemu, migrate_args).await

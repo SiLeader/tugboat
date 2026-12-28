@@ -110,13 +110,35 @@ pub async fn run() {
         network_probe_interval,
     ));
 
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo")
+        && !mountns::mount_propagation_supports_sharing(&mountinfo, &config.csi.publish_dir)
+    {
+        tracing::warn!(
+            "CSI publish_dir '{}' is not on a shared/master mount; CSI mount propagation to Ship mount namespaces may fail (consider MountFlags=shared)",
+            config.csi.publish_dir
+        );
+    }
+
+    let csi_drivers = CsiDrivers::from(config.csi.drivers.clone());
+    let csi_drivers_map = config.csi.drivers;
+    let csi_registration_dir = config.csi.registration_dir.clone();
+    tokio::spawn(csi::discovery::run_csi_discovery_loop(
+        client.clone(),
+        csi_operator.clone(),
+        node_name.clone(),
+        csi_drivers_map,
+        csi_drivers.clone(),
+        csi_registration_dir,
+        network_probe_interval,
+    ));
+
     let reconciler = ShipReconciler::new(
         node_name,
         client,
         runtime_operator,
         cni_operator,
         csi_operator,
-        CsiDrivers::from(config.csi.drivers),
+        csi_drivers,
         config.csi.publish_dir,
         apiserver_ca_cert_path,
     );

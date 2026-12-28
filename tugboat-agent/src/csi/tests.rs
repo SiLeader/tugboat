@@ -108,7 +108,11 @@ fn can_plan_filesystem_publish_target_path() {
     );
     assert_eq!(
         published.staging_target_path,
-        Some("/var/lib/tugboat-agent/csi/ship-uid/.staging/data-volume".to_string())
+        Some(format!(
+            "/var/lib/tugboat-agent/csi/staging/{}/{}/mount",
+            crate::csi::sha256_hex("example.csi"),
+            crate::csi::sha256_hex("volume-001")
+        ))
     );
 }
 
@@ -205,7 +209,13 @@ fn can_prepare_and_cleanup_filesystem_target_path() {
 
     prepare_target_path(&target_path, PublishedAccessType::Filesystem)
         .expect("target path preparation should succeed");
-    assert!(std::path::Path::new(&target_path).is_dir());
+    assert!(
+        std::path::Path::new(&target_path)
+            .parent()
+            .unwrap()
+            .is_dir()
+    );
+    assert!(!std::path::Path::new(&target_path).exists());
 
     cleanup_target_path(&target_path, PublishedAccessType::Filesystem)
         .expect("target path cleanup should succeed");
@@ -227,7 +237,13 @@ fn can_prepare_and_cleanup_block_target_path() {
 
     prepare_target_path(&target_path, PublishedAccessType::Block)
         .expect("target path preparation should succeed");
-    assert!(std::path::Path::new(&target_path).is_file());
+    assert!(
+        std::path::Path::new(&target_path)
+            .parent()
+            .unwrap()
+            .is_dir()
+    );
+    assert!(!std::path::Path::new(&target_path).exists());
 
     cleanup_target_path(&target_path, PublishedAccessType::Block)
         .expect("target path cleanup should succeed");
@@ -531,7 +547,9 @@ async fn can_recover_partial_published_volume_state_from_existing_paths() {
     };
 
     prepare_target_path(&volume.target_path, volume.access_type)
-        .expect("publish target should be created");
+        .expect("publish target parent should be created");
+    std::fs::create_dir_all(&volume.target_path)
+        .expect("simulated CSI plugin should create published directory");
     prepare_directory_path(
         volume
             .staging_target_path
@@ -587,7 +605,9 @@ async fn partial_recovery_is_serialized_for_same_ship() {
     };
 
     prepare_target_path(&volume.target_path, volume.access_type)
-        .expect("publish target should be created");
+        .expect("publish target parent should be created");
+    std::fs::create_dir_all(&volume.target_path)
+        .expect("simulated CSI plugin should create published directory");
     prepare_directory_path(
         volume
             .staging_target_path

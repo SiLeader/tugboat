@@ -171,6 +171,9 @@ mod tests {
                 ..Default::default()
             }],
             all_storage_classes: Vec::new(),
+            all_csi_nodes: Vec::new(),
+            all_csi_drivers: Vec::new(),
+            all_volume_attachments: Vec::new(),
         };
         let node = Node {
             object_meta: Some(ObjectMeta {
@@ -250,6 +253,9 @@ mod tests {
                 }),
                 ..Default::default()
             }],
+            all_csi_nodes: Vec::new(),
+            all_csi_drivers: Vec::new(),
+            all_volume_attachments: Vec::new(),
         };
         let node = Node {
             object_meta: Some(ObjectMeta {

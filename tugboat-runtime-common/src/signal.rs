@@ -14,23 +14,32 @@
 
 use nix::libc::{S_IRUSR, S_IWUSR};
 use nix::sys::stat::Mode;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use tracing::{debug, info};
 
 use crate::Error;
+use crate::pre::ensure_runtime_state_dir;
 use crate::validate::validate_safe_id;
 
-fn create_fifo_path(container_id: &str) -> Result<String, Error> {
+fn create_fifo_path(container_id: &str) -> Result<PathBuf, Error> {
     validate_safe_id(container_id, "container_id")?;
-    Ok(format!("/tmp/tugboat-runtime-{container_id}-exec.fifo"))
+    Ok(ensure_runtime_state_dir()?.join(format!("{container_id}-exec.fifo")))
 }
 
 pub fn create_signal_fifo(container_id: &str) -> Result<(), Error> {
     debug!("Create fifo for signal. id = {container_id}");
     let path = create_fifo_path(container_id)?;
 
-    nix::unistd::mkfifo(path.as_str(), Mode::from_bits_truncate(S_IRUSR | S_IWUSR))?;
+    match fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+
+    nix::unistd::mkfifo(&path, Mode::from_bits_truncate(S_IRUSR | S_IWUSR))?;
     info!("FIFO for signal created. path = {path:?}");
     Ok(())
 }
@@ -43,11 +52,15 @@ pub fn start_signal_using_fifo(container_id: &str) -> Result<(), Error> {
         .write(true)
         .create_new(false)
         .read(false)
+        .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&path)?;
     file.write_all(&[0u8])?;
     file.flush()?;
 
-    info!("Successfully sent signal using fifo. path = {path}");
+    info!(
+        "Successfully sent signal using fifo. path = {}",
+        path.display()
+    );
     Ok(())
 }
 
@@ -55,18 +68,19 @@ pub fn wait_signal_using_fifo(container_id: &str) -> Result<(), Error> {
     debug!("Waiting signal using fifo. id = {container_id}");
     let path = create_fifo_path(container_id)?;
 
-    info!("Waiting signal using fifo. path = {path}");
+    info!("Waiting signal using fifo. path = {}", path.display());
     let mut file = File::options()
         .read(true)
         .write(false)
         .create_new(false)
+        .custom_flags(nix::libc::O_NOFOLLOW)
         .open(&path)?;
     let mut buf = [0u8; 1];
     file.read_exact(&mut buf)?;
-    info!("Received signal using fifo. path = {path}");
+    info!("Received signal using fifo. path = {}", path.display());
 
-    if let Err(e) = std::fs::remove_file(&path) {
-        tracing::warn!("Failed to remove FIFO '{path}': {e}");
+    if let Err(e) = fs::remove_file(&path) {
+        tracing::warn!("Failed to remove FIFO '{}': {e}", path.display());
     }
 
     Ok(())

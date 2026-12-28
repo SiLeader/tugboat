@@ -14,6 +14,7 @@
 
 mod name;
 mod namespace;
+mod network_class;
 mod node_affinity;
 mod reclaim_policy;
 mod ship_scheduling;
@@ -21,6 +22,7 @@ mod volume_binding_mode;
 
 pub use name::*;
 pub use namespace::*;
+pub use network_class::*;
 pub use node_affinity::*;
 pub use reclaim_policy::*;
 pub use ship_scheduling::*;

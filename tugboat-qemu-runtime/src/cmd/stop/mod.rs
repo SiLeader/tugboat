@@ -30,9 +30,24 @@ pub async fn stop(config: QemuVmConfig, args: StopArgs) -> crate::Result<()> {
     let req: VmStopRequest = load_config(args.config)?;
     validate_safe_id(&req.id, "vm id")?;
 
-    let (qmp, _handle) = connect_qmp(config.get_uds_path(&req.id))
-        .await?
-        .spawn_tokio();
+    let (qmp, _handle) = match connect_qmp(config.get_uds_path(&req.id)).await {
+        Ok(stream) => stream.spawn_tokio(),
+        Err(err) => {
+            let is_dead_socket = matches!(
+                &err,
+                crate::Error::Io(io_err)
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+            );
+            if is_dead_socket {
+                tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(&req.id);
+                tugboat_runtime_common::pre::cleanup_orphan_runtime_process(&req.id);
+            }
+            return Err(err);
+        }
+    };
 
     match req.stop_type {
         VmStopType::Shutdown => {
@@ -46,6 +61,8 @@ pub async fn stop(config: QemuVmConfig, args: StopArgs) -> crate::Result<()> {
         VmStopType::PowerOff => {
             info!("Sending quit to VM {}", req.id);
             execute_with_timeout(qmp.execute(qapi::qmp::quit {}), "Timed out issuing quit").await?;
+            tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(&req.id);
+            let _ = tugboat_runtime_common::pre::remove_runtime_pid_file(&req.id);
         }
     }
 

@@ -36,9 +36,50 @@ pub(crate) struct CsiConfig {
     pub rpc_timeout_seconds: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub(crate) struct CsiTlsConfigDto {
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub client_cert_path: Option<String>,
+    #[serde(default)]
+    pub client_key_path: Option<String>,
+    #[serde(default)]
+    pub server_name: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ProvisionerConfig {
+    #[serde(default)]
     pub socket_path: String,
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    #[serde(default)]
+    pub tls: Option<CsiTlsConfigDto>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl ProvisionerConfig {
+    pub(crate) fn effective_endpoint(
+        &self,
+    ) -> Result<tugboat_csi_operator::CsiEndpoint, tugboat_csi_operator::Error> {
+        let uri = self
+            .endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.socket_path);
+        let tls = self
+            .tls
+            .as_ref()
+            .map(|t| tugboat_csi_operator::CsiTlsConfig {
+                ca_cert_path: t.ca_cert_path.clone(),
+                client_cert_path: t.client_cert_path.clone(),
+                client_key_path: t.client_key_path.clone(),
+                server_name: t.server_name.clone(),
+            });
+        tugboat_csi_operator::CsiEndpoint::from_uri(uri, tls, self.allow_insecure_http)
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

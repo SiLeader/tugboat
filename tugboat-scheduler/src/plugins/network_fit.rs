@@ -46,7 +46,7 @@ impl FilterPlugin for NetworkFitFilter {
                 Err(reason) => return FilterResult::Reject(reason),
             };
             if let Err(reason) =
-                collect_required_plugins(&mut required_plugins, resolved.spec, network_ref)
+                collect_required_plugins(&mut required_plugins, resolved.spec, node, network_ref)
             {
                 return FilterResult::Reject(reason);
             }
@@ -165,29 +165,14 @@ fn require_node_in_ready_nodes(
 fn collect_required_plugins(
     required_plugins: &mut BTreeSet<String>,
     spec: &NetworkClassSpec,
+    node: &Node,
     network_ref: &ShipNetworkClassReference,
 ) -> Result<(), String> {
-    let plugin = normalized_plugin(spec);
-    if plugin.eq_ignore_ascii_case("bridge") {
-        required_plugins.insert("bridge".to_string());
-    } else if plugin.eq_ignore_ascii_case("flannel") {
-        required_plugins.insert("bridge".to_string());
-        required_plugins.insert("flannel".to_string());
-        if spec
-            .flannel
-            .as_ref()
-            .and_then(|flannel| flannel.port_mappings)
-            .unwrap_or(false)
-        {
-            required_plugins.insert("portmap".to_string());
-        }
-    } else {
-        return Err(format!(
-            "network reference '{}' requests unsupported cniPlugin '{}'",
-            network_ref.name, plugin
-        ));
+    let plugins = tugboat_resources::cni::extract_required_plugins(spec, Some(node))
+        .map_err(|reason| format!("network reference '{}' failed: {reason}", network_ref.name))?;
+    for plugin in plugins {
+        required_plugins.insert(plugin);
     }
-
     Ok(())
 }
 
@@ -211,11 +196,6 @@ fn require_plugin_ready(statuses: &[NodeCniPluginStatus], plugin: &str) -> Resul
     }
 }
 
-fn normalized_plugin(spec: &NetworkClassSpec) -> &str {
-    let plugin = spec.cni_plugin.trim();
-    if plugin.is_empty() { "bridge" } else { plugin }
-}
-
 fn network_class_ref_name(
     ctx: &SchedulingContext,
     network_ref: &ShipNetworkClassReference,
@@ -231,8 +211,8 @@ mod tests {
     use super::*;
     use crate::framework::SchedulingContext;
     use tugboat_resources::manifests::core::v1::{
-        ClusterNetworkClass, FlannelNetworkClass, NetworkClass, NetworkClassStatus, NodeStatus,
-        Ship, ShipClass, ShipSpec,
+        BridgeNetworkSpec, ClusterNetworkClass, NetworkClass, NetworkClassStatus, NodeStatus, Ship,
+        ShipClass, ShipSpec,
     };
     use tugboat_resources::manifests::meta::v1::ObjectMeta;
 
@@ -246,10 +226,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_node_missing_bridge_for_default_network_class() {
+    fn rejects_node_missing_bridge_for_bridge_network_class() {
         let filter = NetworkFitFilter;
         let ctx = scheduling_context(
-            vec![network_class("default", "frontend", "")],
+            vec![network_class("default", "frontend")],
             vec![],
             ship(vec![network_ref("NetworkClass", "frontend")]),
         );
@@ -262,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_flannel_network_when_portmap_is_not_ready() {
+    fn rejects_raw_cni_config_when_portmap_is_not_ready() {
         let filter = NetworkFitFilter;
         let ctx = scheduling_context(
             vec![],
@@ -273,6 +253,7 @@ mod tests {
             ("loopback", true, "ready"),
             ("bridge", true, "ready"),
             ("flannel", true, "ready"),
+            ("host-local", true, "ready"),
             ("portmap", false, "missing"),
         ]);
 
@@ -283,31 +264,18 @@ mod tests {
     }
 
     #[test]
-    fn accepts_mixed_case_flannel_plugin_name() {
+    fn accepts_raw_cni_config_when_all_required_plugins_are_ready() {
         let filter = NetworkFitFilter;
         let ctx = scheduling_context(
             vec![],
-            vec![ClusterNetworkClass {
-                object_meta: Some(ObjectMeta {
-                    name: Some("overlay".to_string()),
-                    ..Default::default()
-                }),
-                spec: Some(NetworkClassSpec {
-                    cni_plugin: "FlAnNeL".to_string(),
-                    ..Default::default()
-                }),
-                status: Some(NetworkClassStatus {
-                    ready_nodes: vec!["node-a".to_string()],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }],
+            vec![cluster_network_class("overlay", false)],
             ship(vec![network_ref("ClusterNetworkClass", "overlay")]),
         );
         let node = node_with_plugins(&[
             ("loopback", true, "ready"),
             ("bridge", true, "ready"),
             ("flannel", true, "ready"),
+            ("host-local", true, "ready"),
         ]);
 
         assert!(matches!(filter.filter(&ctx, &node), FilterResult::Accept));
@@ -323,7 +291,13 @@ mod tests {
                     namespace: Some("default".to_string()),
                     ..Default::default()
                 }),
-                spec: Some(NetworkClassSpec::default()),
+                spec: Some(NetworkClassSpec {
+                    bridge: Some(BridgeNetworkSpec {
+                        subnet: "10.42.0.0/24".to_string(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
                 status: Some(NetworkClassStatus {
                     ready_nodes: vec!["node-b".to_string()],
                     ..Default::default()
@@ -333,7 +307,11 @@ mod tests {
             vec![],
             ship(vec![network_ref("NetworkClass", "frontend")]),
         );
-        let node = node_with_plugins(&[("loopback", true, "ready"), ("bridge", true, "ready")]);
+        let node = node_with_plugins(&[
+            ("loopback", true, "ready"),
+            ("bridge", true, "ready"),
+            ("host-local", true, "ready"),
+        ]);
 
         match filter.filter(&ctx, &node) {
             FilterResult::Reject(reason) => assert!(reason.contains("not ready on node")),
@@ -358,6 +336,9 @@ mod tests {
             all_persistent_volume_claims: Vec::new(),
             all_persistent_volumes: Vec::new(),
             all_storage_classes: Vec::new(),
+            all_csi_nodes: Vec::new(),
+            all_csi_drivers: Vec::new(),
+            all_volume_attachments: Vec::new(),
         }
     }
 
@@ -385,7 +366,7 @@ mod tests {
         }
     }
 
-    fn network_class(namespace: &str, name: &str, cni_plugin: &str) -> NetworkClass {
+    fn network_class(namespace: &str, name: &str) -> NetworkClass {
         NetworkClass {
             object_meta: Some(ObjectMeta {
                 name: Some(name.to_string()),
@@ -393,7 +374,10 @@ mod tests {
                 ..Default::default()
             }),
             spec: Some(NetworkClassSpec {
-                cni_plugin: cni_plugin.to_string(),
+                bridge: Some(BridgeNetworkSpec {
+                    subnet: "10.42.0.0/24".to_string(),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..Default::default()
@@ -401,17 +385,18 @@ mod tests {
     }
 
     fn cluster_network_class(name: &str, port_mappings: bool) -> ClusterNetworkClass {
+        let raw = if port_mappings {
+            r#"{"cniVersion":"1.0.0","name":"overlay","plugins":[{"type":"flannel","delegate":{"type":"bridge","ipam":{"type":"host-local"}}},{"type":"portmap"}]}"#
+        } else {
+            r#"{"cniVersion":"1.0.0","name":"overlay","plugins":[{"type":"flannel","delegate":{"type":"bridge","ipam":{"type":"host-local"}}}]}"#
+        };
         ClusterNetworkClass {
             object_meta: Some(ObjectMeta {
                 name: Some(name.to_string()),
                 ..Default::default()
             }),
             spec: Some(NetworkClassSpec {
-                cni_plugin: "flannel".to_string(),
-                flannel: Some(FlannelNetworkClass {
-                    port_mappings: Some(port_mappings),
-                    ..Default::default()
-                }),
+                cni_config: Some(raw.to_string()),
                 ..Default::default()
             }),
             ..Default::default()

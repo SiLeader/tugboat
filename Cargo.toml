@@ -36,6 +36,7 @@ members = [
     "tugboat-csi-operator",
     # misc
     "tugboat-cli",
+    "tugboat-k8s-compat-proxy",
     # tests
     "tests/integration",
 ]

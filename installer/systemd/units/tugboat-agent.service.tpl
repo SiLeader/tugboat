@@ -17,6 +17,7 @@ CapabilityBoundingSet=CAP_NET_ADMIN CAP_SYS_ADMIN CAP_NET_RAW
 # Keep host network and mount namespace access available to the agent.
 PrivateNetwork=false
 PrivateMounts=false
+MountFlags=shared
 Delegate=yes
 
 # Writable state used by the agent and child runtime processes.

@@ -56,8 +56,8 @@
               tugboat_multipass_nodes_response.json['items'] | default([])
               | map(attribute='metadata.name') | list | sort
             ) == (tugboat_multipass_worker_names | sort)
-          - tugboat_multipass_network_response.json.spec.cniPlugin == 'flannel'
-          - tugboat_multipass_network_response.json.spec.subnet == tugboat_cni_subnet
+          - tugboat_multipass_network_response.json.spec.cniConfig is defined
+          - "'\"flannel\"' in (tugboat_multipass_network_response.json.spec.cniConfig | string)"
           - >-
             (
               tugboat_multipass_network_response.json.status.readyNodes | default([])

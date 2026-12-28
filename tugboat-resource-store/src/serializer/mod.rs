@@ -32,6 +32,7 @@ use tugboat_resources::manifests::meta::v1::TypeMeta;
 use tugboat_resources::manifests::snapshot::v1::{
     VolumeSnapshot, VolumeSnapshotClass, VolumeSnapshotContent,
 };
+use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
 use tugboat_resources::{Resource, StaticResource};
 
 pub trait Serializable: Resource + Sized {
@@ -102,6 +103,9 @@ protobuf_serializable!(ReplicaSet);
 protobuf_serializable!(VolumeSnapshot);
 protobuf_serializable!(VolumeSnapshotContent);
 protobuf_serializable!(VolumeSnapshotClass);
+protobuf_serializable!(CsiDriver);
+protobuf_serializable!(CsiNode);
+protobuf_serializable!(VolumeAttachment);
 
 #[cfg(test)]
 mod tests {
@@ -132,6 +136,7 @@ mod tests {
         VolumeSnapshotContentSource, VolumeSnapshotContentSpec, VolumeSnapshotSource,
         VolumeSnapshotSpec,
     };
+    use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
     use tugboat_resources::resource_api;
 
     fn serializable_descriptor<T: StaticSerializable>() -> resource_api::ResourceApiDescriptor {
@@ -166,6 +171,9 @@ mod tests {
             serializable_descriptor::<VolumeSnapshot>(),
             serializable_descriptor::<VolumeSnapshotContent>(),
             serializable_descriptor::<VolumeSnapshotClass>(),
+            serializable_descriptor::<CsiDriver>(),
+            serializable_descriptor::<CsiNode>(),
+            serializable_descriptor::<VolumeAttachment>(),
         ]
     }
 
