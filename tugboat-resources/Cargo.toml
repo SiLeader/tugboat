@@ -25,9 +25,10 @@ serde_json.workspace = true
 prost.workspace = true
 
 regex.workspace = true
+sha2.workspace = true
 
 utoipa = { workspace = true, optional = true }
-chrono = { version = "0.4.44", features = ["serde"] }
+jiff.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true

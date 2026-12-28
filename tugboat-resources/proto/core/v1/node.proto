@@ -55,6 +55,16 @@ message NodeStatus {
   repeated NodeCondition conditions = 1;
   repeated NodeCniPluginStatus cni_plugins = 2;
   repeated NodeImageStatus images = 3;
+  repeated NodeCniNetworkStatus cni_networks = 4;
+}
+
+message NodeCniNetworkStatus {
+  string name = 1;
+  string file_name = 2;
+  string cni_version = 3;
+  repeated string plugins = 4;
+  bool ready = 5;
+  string message = 6;
 }
 
 message NodeImageStatus {

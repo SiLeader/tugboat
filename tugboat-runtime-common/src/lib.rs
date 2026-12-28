@@ -20,6 +20,7 @@ pub mod pre;
 pub mod signal;
 pub mod snapshot;
 pub mod validate;
+pub mod virtiofs;
 
 #[derive(Debug, Error)]
 pub enum Error {

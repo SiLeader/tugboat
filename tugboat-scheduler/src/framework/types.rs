@@ -16,6 +16,7 @@ use tugboat_resources::manifests::core::v1::{
     ClusterNetworkClass, NetworkClass, Node, PersistentVolume, PersistentVolumeClaim, RuntimeClass,
     Ship, ShipClass, StorageClass,
 };
+use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
 
 /// Context shared across plugin invocations for a single scheduling cycle.
 pub struct SchedulingContext {
@@ -41,6 +42,12 @@ pub struct SchedulingContext {
     pub all_persistent_volumes: Vec<PersistentVolume>,
     /// All StorageClasses in the cluster (for WFFC topology checks).
     pub all_storage_classes: Vec<StorageClass>,
+    /// All CsiNodes in the cluster (for driver fit & volume limit checks).
+    pub all_csi_nodes: Vec<CsiNode>,
+    /// All CsiDrivers in the cluster.
+    pub all_csi_drivers: Vec<CsiDriver>,
+    /// All VolumeAttachments in the cluster (for node volume limit checks).
+    pub all_volume_attachments: Vec<VolumeAttachment>,
 }
 
 impl SchedulingContext {
@@ -106,22 +113,34 @@ impl SchedulingContext {
         result
     }
 
-    /// Return PVCs referenced by PVC-backed volumes of the Ship being scheduled.
+    /// Return PVCs referenced by PVC-backed volumes or `volume_claim_ref` of the Ship being scheduled.
     pub fn ship_persistent_volume_claims(&self) -> Vec<&PersistentVolumeClaim> {
         let namespace = self.ship_namespace();
         let Some(spec) = self.ship.spec.as_ref() else {
             return Vec::new();
         };
 
-        let mut result = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut claim_names = Vec::new();
+        for claim_ref in &spec.volume_claim_ref {
+            if !claim_ref.name.is_empty() && seen.insert(claim_ref.name.as_str()) {
+                claim_names.push(claim_ref.name.as_str());
+            }
+        }
         for volume in &spec.volumes {
             let Some(pvc_source) = volume.persistent_volume_claim.as_ref() else {
                 continue;
             };
-            let claim_name = &pvc_source.claim_name;
+            if !pvc_source.claim_name.is_empty() && seen.insert(pvc_source.claim_name.as_str()) {
+                claim_names.push(pvc_source.claim_name.as_str());
+            }
+        }
+
+        let mut result = Vec::new();
+        for claim_name in claim_names {
             if let Some(pvc) = self.all_persistent_volume_claims.iter().find(|pvc| {
                 let meta = pvc.object_meta.as_ref();
-                meta.and_then(|m| m.name.as_deref()) == Some(claim_name.as_str())
+                meta.and_then(|m| m.name.as_deref()) == Some(claim_name)
                     && meta.and_then(|m| m.namespace.as_deref()) == Some(namespace)
             }) {
                 result.push(pvc);
@@ -176,6 +195,12 @@ impl SchedulingContext {
                 .and_then(|meta| meta.name.as_deref())
                 == Some(name)
         })
+    }
+
+    pub fn find_csi_node(&self, node_name: &str) -> Option<&CsiNode> {
+        self.all_csi_nodes
+            .iter()
+            .find(|n| n.object_meta.as_ref().and_then(|m| m.name.as_deref()) == Some(node_name))
     }
 
     /// Get CPU and memory requested by the Ship being scheduled.

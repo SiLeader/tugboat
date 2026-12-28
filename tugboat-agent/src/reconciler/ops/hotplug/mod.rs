@@ -25,6 +25,7 @@ pub(crate) struct HotplugBaseline {
     pub current_memory_bytes: u64,
     pub current_nic_ids: Vec<String>,
     pub current_volume_ids: Vec<String>,
+    pub has_virtiofs_volumes: bool,
 }
 
 #[derive(Clone)]
@@ -56,7 +57,12 @@ pub(crate) fn classify_hotplug_changes(
     let hotplug = hotplug.cloned().unwrap_or_default();
 
     let cpu = classify_cpu(baseline, desired, &hotplug, &mut unsupported);
-    let memory = classify_memory(baseline, desired, &hotplug, &mut unsupported);
+    let has_virtiofs = desired
+        .volumes_added
+        .iter()
+        .any(|v| v.kind == VmVolumeKind::Filesystem)
+        || baseline.has_virtiofs_volumes;
+    let memory = classify_memory(baseline, desired, &hotplug, has_virtiofs, &mut unsupported);
     let networks = classify_networks(
         old_spec,
         new_spec,
@@ -149,6 +155,7 @@ fn classify_memory(
     baseline: &HotplugBaseline,
     desired: &HotplugDesired,
     hotplug: &RuntimeHotplug,
+    has_virtiofs: bool,
     unsupported: &mut bool,
 ) -> MemoryClassification {
     if desired.desired_memory_bytes == baseline.current_memory_bytes {
@@ -170,6 +177,7 @@ fn classify_memory(
         MemoryClassification {
             config: Some(VmMemoryHotplugConfig {
                 size: desired.desired_memory_bytes,
+                shared: has_virtiofs,
             }),
             actual_size: desired.memory_size.clone(),
         }
@@ -233,8 +241,8 @@ fn classify_networks(
         if !allowed || added_indexes.len() != desired.nics_added.len() {
             *unsupported = true;
         } else {
-            for nic in &desired.nics_added {
-                current_ids.push(nic_device_id(&nic.mac_address));
+            for (&idx, nic) in added_indexes.iter().zip(desired.nics_added.iter()) {
+                current_ids.insert(idx.min(current_ids.len()), nic_device_id(&nic.mac_address));
             }
             added = desired.nics_added.clone();
         }
@@ -315,10 +323,12 @@ fn classify_volumes(
 fn network_ref_key(
     reference: &tugboat_resources::manifests::core::v1::ShipNetworkClassReference,
 ) -> String {
-    format!(
-        "{}|{}|{}",
-        reference.api_group, reference.kind, reference.name
-    )
+    let group = if reference.api_group.is_empty() {
+        "core"
+    } else {
+        reference.api_group.as_str()
+    };
+    format!("{group}|{}|{}", reference.kind, reference.name)
 }
 
 fn pvc_volume_aliases(spec: &ShipSpec) -> Vec<String> {

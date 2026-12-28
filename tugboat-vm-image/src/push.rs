@@ -15,8 +15,8 @@
 use crate::auth::load_auth_or_anonymous;
 use crate::compress::compress_gzip;
 use crate::{Arch, Error, Format, METADATA_MEDIA_TYPE, VmImageRegistry};
-use oci_distribution::Reference;
-use oci_distribution::client::{Config, ImageLayer};
+use oci_client::Reference;
+use oci_client::client::{Config, ImageLayer};
 use serde::Serialize;
 use tracing::{debug, info};
 
@@ -80,12 +80,12 @@ fn build_layers(arch: Arch, format: Format, disk_data: Vec<u8>) -> Result<Vec<Im
     Ok(vec![
         ImageLayer {
             media_type: format.media_type().to_string(),
-            data: disk_data,
+            data: disk_data.into(),
             annotations: None,
         },
         ImageLayer {
             media_type: METADATA_MEDIA_TYPE.to_string(),
-            data: metadata,
+            data: metadata.into(),
             annotations: None,
         },
     ])

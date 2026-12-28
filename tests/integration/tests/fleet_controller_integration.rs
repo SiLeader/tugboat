@@ -1014,10 +1014,11 @@ fn cluster_network_class_manifest(name: &str) -> Value {
             "name": name
         },
         "spec": {
-            "subnet": "10.100.0.0/24",
-            "cniPlugin": "bridge",
-            "internetAccess": true,
-            "clusterNetwork": false
+            "bridge": {
+                "subnet": "10.100.0.0/24",
+                "isGateway": true,
+                "ipMasquerade": true
+            }
         }
     })
 }

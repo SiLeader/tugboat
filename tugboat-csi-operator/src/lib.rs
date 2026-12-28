@@ -1,9 +1,13 @@
 use crate::proto::csi::v1::controller_client::ControllerClient;
 use crate::proto::csi::v1::controller_service_capability;
 use crate::proto::csi::v1::controller_service_capability::rpc::Type as ControllerServiceCapabilityType;
+use crate::proto::csi::v1::identity_client::IdentityClient;
 use crate::proto::csi::v1::node_client::NodeClient;
 use crate::proto::csi::v1::node_service_capability;
 use crate::proto::csi::v1::node_service_capability::rpc::Type as NodeServiceCapabilityType;
+use crate::proto::csi::v1::plugin_capability;
+use crate::proto::csi::v1::plugin_capability::service::Type as PluginServiceType;
+use crate::proto::csi::v1::plugin_capability::volume_expansion::Type as PluginExpansionType;
 use crate::proto::csi::v1::volume_capability::access_mode::Mode;
 use crate::proto::csi::v1::volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume};
 use crate::proto::csi::v1::volume_content_source;
@@ -11,23 +15,21 @@ use crate::proto::csi::v1::volume_usage::Unit as VolumeUsageProtoUnit;
 use crate::proto::csi::v1::{
     CapacityRange, ControllerExpandVolumeRequest, ControllerGetCapabilitiesRequest,
     ControllerPublishVolumeRequest, ControllerUnpublishVolumeRequest, CreateSnapshotRequest,
-    CreateVolumeRequest, DeleteSnapshotRequest, DeleteVolumeRequest, ListSnapshotsRequest,
-    NodeExpandVolumeRequest, NodeGetCapabilitiesRequest, NodeGetVolumeStatsRequest,
-    NodePublishVolumeRequest, NodeStageVolumeRequest, NodeUnpublishVolumeRequest,
-    NodeUnstageVolumeRequest, Topology, TopologyRequirement, VolumeCapability, VolumeContentSource,
+    CreateVolumeRequest, DeleteSnapshotRequest, DeleteVolumeRequest, GetCapacityRequest,
+    GetPluginCapabilitiesRequest, GetPluginInfoRequest, ListSnapshotsRequest,
+    NodeExpandVolumeRequest, NodeGetCapabilitiesRequest, NodeGetInfoRequest,
+    NodeGetVolumeStatsRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest, ProbeRequest, Topology,
+    TopologyRequirement, ValidateVolumeCapabilitiesRequest, VolumeCapability, VolumeContentSource,
 };
+pub use endpoint::{CsiEndpoint, CsiTlsConfig};
 pub use error::Error;
-use hyper_util::rt::TokioIo;
 use std::collections::HashMap;
-use std::io;
-use std::path::Path;
 use std::sync::Arc;
-use tokio::net::UnixStream;
 use tokio::sync::RwLock;
 use tokio::time::{Duration, timeout};
 use tonic::Code;
-use tonic::transport::{Channel, Endpoint, Uri};
-use tower::service_fn;
+use tonic::transport::Channel;
 
 const DEFAULT_SOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(test))]
@@ -35,6 +37,7 @@ const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const DEFAULT_RPC_CALL_TIMEOUT: Duration = Duration::from_millis(200);
 
+mod endpoint;
 mod error;
 mod proto;
 
@@ -51,6 +54,42 @@ impl Default for CsiTimeouts {
             rpc_call_timeout: DEFAULT_RPC_CALL_TIMEOUT,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeState {
+    Ready,
+    NotReady,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginInfo {
+    pub name: String,
+    pub vendor_version: String,
+    pub manifest: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginCapability {
+    ControllerService,
+    VolumeAccessibilityConstraints,
+    GroupControllerService,
+    VolumeExpansionOnline,
+    VolumeExpansionOffline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeInfo {
+    pub node_id: String,
+    pub max_volumes_per_node: i64,
+    pub accessible_topology: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapacityInfo {
+    pub available_capacity: i64,
+    pub maximum_volume_size: Option<i64>,
+    pub minimum_volume_size: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -70,6 +109,10 @@ pub enum CsiAccessMode {
     ReadOnlyMany,
     ReadWriteOnce,
     ReadWriteMany,
+    ReadWriteOncePod,
+    SingleNodeMultiWriter,
+    SingleNodeReaderOnly,
+    MultiNodeSingleWriter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,12 +133,15 @@ pub enum NodeCapability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerCapability {
+    CreateDeleteVolume,
     PublishUnpublishVolume,
     PublishReadonly,
     ExpandVolume,
     CreateDeleteSnapshot,
     ListSnapshots,
     CloneVolume,
+    GetCapacity,
+    ListVolumes,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +225,15 @@ impl TugboatCsiOperator {
         }
     }
 
+    async fn connect_identity_client(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<IdentityClient<Channel>, error::Error> {
+        Ok(IdentityClient::new(
+            self.connect_endpoint_channel(endpoint).await?,
+        ))
+    }
+
     async fn connect_node_client(
         &self,
         socket_path: &str,
@@ -195,18 +250,206 @@ impl TugboatCsiOperator {
         ))
     }
 
-    async fn connect_channel(&self, socket_path: &str) -> Result<Channel, error::Error> {
-        let socket_path = normalize_socket_path(socket_path)?;
+    async fn connect_controller_endpoint_client(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<ControllerClient<Channel>, error::Error> {
+        Ok(ControllerClient::new(
+            self.connect_endpoint_channel(endpoint).await?,
+        ))
+    }
 
-        if let Some(cached) = self.channel_cache.read().await.get(&socket_path).cloned() {
+    async fn connect_channel(&self, socket_path: &str) -> Result<Channel, error::Error> {
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.connect_endpoint_channel(&ep).await
+    }
+
+    async fn connect_endpoint_channel(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<Channel, error::Error> {
+        let key = endpoint.cache_key_async().await;
+        if let Some(cached) = self.channel_cache.read().await.get(&key).cloned() {
             return Ok(cached);
         }
 
-        let channel =
-            connect_channel_once(&socket_path, self.timeouts.socket_connect_timeout).await?;
+        let channel = endpoint
+            .connect(self.timeouts.socket_connect_timeout)
+            .await?;
         let mut cache = self.channel_cache.write().await;
-        let entry = cache.entry(socket_path).or_insert_with(|| channel.clone());
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let entry = cache.entry(key).or_insert_with(|| channel.clone());
         Ok(entry.clone())
+    }
+
+    pub async fn get_plugin_info(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<PluginInfo, error::Error> {
+        let mut client = self.connect_identity_client(endpoint).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.get_plugin_info(GetPluginInfoRequest {}),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(|s| map_rpc_error("GetPluginInfo", s))?
+        .into_inner();
+        Ok(PluginInfo {
+            name: response.name,
+            vendor_version: response.vendor_version,
+            manifest: response.manifest,
+        })
+    }
+
+    pub async fn get_plugin_capabilities(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<Vec<PluginCapability>, error::Error> {
+        let mut client = self.connect_identity_client(endpoint).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.get_plugin_capabilities(GetPluginCapabilitiesRequest {}),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(|s| map_rpc_error("GetPluginCapabilities", s))?
+        .into_inner();
+        Ok(response
+            .capabilities
+            .into_iter()
+            .filter_map(|cap| match cap.r#type {
+                Some(plugin_capability::Type::Service(s)) => {
+                    match PluginServiceType::try_from(s.r#type).ok()? {
+                        PluginServiceType::ControllerService => {
+                            Some(PluginCapability::ControllerService)
+                        }
+                        PluginServiceType::VolumeAccessibilityConstraints => {
+                            Some(PluginCapability::VolumeAccessibilityConstraints)
+                        }
+                        PluginServiceType::GroupControllerService => {
+                            Some(PluginCapability::GroupControllerService)
+                        }
+                        _ => None,
+                    }
+                }
+                Some(plugin_capability::Type::VolumeExpansion(v)) => {
+                    match PluginExpansionType::try_from(v.r#type).ok()? {
+                        PluginExpansionType::Online => {
+                            Some(PluginCapability::VolumeExpansionOnline)
+                        }
+                        PluginExpansionType::Offline => {
+                            Some(PluginCapability::VolumeExpansionOffline)
+                        }
+                        _ => None,
+                    }
+                }
+                None => None,
+            })
+            .collect())
+    }
+
+    pub async fn probe(&self, endpoint: &CsiEndpoint) -> Result<ProbeState, error::Error> {
+        let mut client = self.connect_identity_client(endpoint).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.probe(ProbeRequest {}),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(|s| map_rpc_error("Probe", s))?
+        .into_inner();
+        // Per CSI spec: omitted `ready` means Ready.
+        match response.ready {
+            Some(false) => Ok(ProbeState::NotReady),
+            _ => Ok(ProbeState::Ready),
+        }
+    }
+
+    pub async fn node_get_info(&self, socket_path: &str) -> Result<NodeInfo, error::Error> {
+        let mut client = self.connect_node_client(socket_path).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.node_get_info(NodeGetInfoRequest {}),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(|s| map_rpc_error("NodeGetInfo", s))?
+        .into_inner();
+        Ok(NodeInfo {
+            node_id: response.node_id,
+            max_volumes_per_node: response.max_volumes_per_node,
+            accessible_topology: response
+                .accessible_topology
+                .map(|t| t.segments)
+                .unwrap_or_default(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn validate_volume_capabilities(
+        &self,
+        endpoint: &CsiEndpoint,
+        volume_id: String,
+        volume_context: HashMap<String, String>,
+        access_modes: Vec<CsiAccessMode>,
+        access_type: CsiAccessType,
+        fs_type: Option<String>,
+        mount_flags: Vec<String>,
+        parameters: HashMap<String, String>,
+        secrets: HashMap<String, String>,
+    ) -> Result<bool, error::Error> {
+        validate_volume_id(&volume_id)?;
+        validate_access_modes(&access_modes)?;
+        let req = ValidateVolumeCapabilitiesRequest {
+            volume_id,
+            volume_context,
+            volume_capabilities: access_modes
+                .into_iter()
+                .map(|m| volume_capability(m, access_type, fs_type.clone(), mount_flags.clone()))
+                .collect(),
+            parameters,
+            secrets,
+            mutable_parameters: Default::default(),
+        };
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.validate_volume_capabilities(req),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(|s| map_rpc_error("ValidateVolumeCapabilities", s))?
+        .into_inner();
+        Ok(response.confirmed.is_some())
+    }
+
+    pub async fn get_capacity(
+        &self,
+        endpoint: &CsiEndpoint,
+        parameters: HashMap<String, String>,
+        accessible_topology: Option<HashMap<String, String>>,
+    ) -> Result<CapacityInfo, error::Error> {
+        let req = GetCapacityRequest {
+            volume_capabilities: Vec::new(),
+            parameters,
+            accessible_topology: accessible_topology
+                .filter(|s| !s.is_empty())
+                .map(|segments| Topology { segments }),
+        };
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        let response = timeout(self.timeouts.rpc_call_timeout, client.get_capacity(req))
+            .await
+            .map_err(|_| error::Error::RpcTimeout)?
+            .map_err(|s| map_rpc_error("GetCapacity", s))?
+            .into_inner();
+        Ok(CapacityInfo {
+            available_capacity: response.available_capacity,
+            maximum_volume_size: response.maximum_volume_size,
+            minimum_volume_size: response.minimum_volume_size,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -238,9 +481,9 @@ impl TugboatCsiOperator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn create_volume_with_source(
+    pub async fn create_volume_endpoint(
         &self,
-        socket_path: &str,
+        endpoint: &CsiEndpoint,
         name: String,
         capacity_bytes: Option<i64>,
         parameters: HashMap<String, String>,
@@ -249,6 +492,36 @@ impl TugboatCsiOperator {
         secrets: HashMap<String, String>,
         mount_flags: Vec<String>,
         accessibility_topologies: Vec<HashMap<String, String>>,
+    ) -> Result<ProvisionedVolume, error::Error> {
+        self.create_volume_with_topology_requirements_endpoint(
+            endpoint,
+            name,
+            capacity_bytes,
+            parameters,
+            access_modes,
+            access_type,
+            secrets,
+            mount_flags,
+            accessibility_topologies.clone(),
+            accessibility_topologies,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_volume_with_topology_requirements_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+        name: String,
+        capacity_bytes: Option<i64>,
+        parameters: HashMap<String, String>,
+        access_modes: Vec<CsiAccessMode>,
+        access_type: CsiAccessType,
+        secrets: HashMap<String, String>,
+        mount_flags: Vec<String>,
+        requisite_topologies: Vec<HashMap<String, String>>,
+        preferred_topologies: Vec<HashMap<String, String>>,
         content_source: Option<CsiVolumeContentSource>,
     ) -> Result<ProvisionedVolume, error::Error> {
         validate_volume_name(&name)?;
@@ -257,8 +530,8 @@ impl TugboatCsiOperator {
 
         let volume_content_source = match content_source {
             Some(CsiVolumeContentSource::Snapshot { snapshot_id }) => {
-                self.ensure_controller_capability(
-                    socket_path,
+                self.ensure_controller_capability_endpoint(
+                    endpoint,
                     ControllerCapability::CreateDeleteSnapshot,
                 )
                 .await?;
@@ -269,8 +542,11 @@ impl TugboatCsiOperator {
                 })
             }
             Some(CsiVolumeContentSource::Volume { volume_id }) => {
-                self.ensure_controller_capability(socket_path, ControllerCapability::CloneVolume)
-                    .await?;
+                self.ensure_controller_capability_endpoint(
+                    endpoint,
+                    ControllerCapability::CloneVolume,
+                )
+                .await?;
                 Some(VolumeContentSource {
                     r#type: Some(volume_content_source::Type::Volume(
                         volume_content_source::VolumeSource { volume_id },
@@ -295,11 +571,14 @@ impl TugboatCsiOperator {
             parameters,
             secrets,
             volume_content_source,
-            accessibility_requirements: topology_requirement(accessibility_topologies),
+            accessibility_requirements: topology_requirement_split(
+                requisite_topologies,
+                preferred_topologies,
+            ),
             mutable_parameters: Default::default(),
         };
 
-        let mut client = self.connect_controller_client(socket_path).await?;
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
         let response = timeout(self.timeouts.rpc_call_timeout, client.create_volume(req))
             .await
             .map_err(|_| error::Error::RpcTimeout)?
@@ -322,20 +601,123 @@ impl TugboatCsiOperator {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_volume_with_topology_requirements(
+        &self,
+        socket_path: &str,
+        name: String,
+        capacity_bytes: Option<i64>,
+        parameters: HashMap<String, String>,
+        access_modes: Vec<CsiAccessMode>,
+        access_type: CsiAccessType,
+        secrets: HashMap<String, String>,
+        mount_flags: Vec<String>,
+        requisite_topologies: Vec<HashMap<String, String>>,
+        preferred_topologies: Vec<HashMap<String, String>>,
+        content_source: Option<CsiVolumeContentSource>,
+    ) -> Result<ProvisionedVolume, error::Error> {
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.create_volume_with_topology_requirements_endpoint(
+            &ep,
+            name,
+            capacity_bytes,
+            parameters,
+            access_modes,
+            access_type,
+            secrets,
+            mount_flags,
+            requisite_topologies,
+            preferred_topologies,
+            content_source,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_volume_with_source(
+        &self,
+        socket_path: &str,
+        name: String,
+        capacity_bytes: Option<i64>,
+        parameters: HashMap<String, String>,
+        access_modes: Vec<CsiAccessMode>,
+        access_type: CsiAccessType,
+        secrets: HashMap<String, String>,
+        mount_flags: Vec<String>,
+        accessibility_topologies: Vec<HashMap<String, String>>,
+        content_source: Option<CsiVolumeContentSource>,
+    ) -> Result<ProvisionedVolume, error::Error> {
+        self.create_volume_with_topology_requirements(
+            socket_path,
+            name,
+            capacity_bytes,
+            parameters,
+            access_modes,
+            access_type,
+            secrets,
+            mount_flags,
+            accessibility_topologies.clone(),
+            accessibility_topologies,
+            content_source,
+        )
+        .await
+    }
+
+    pub async fn delete_volume_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+        volume_id: String,
+        secrets: HashMap<String, String>,
+    ) -> Result<(), error::Error> {
+        let req = DeleteVolumeRequest { volume_id, secrets };
+
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        timeout(self.timeouts.rpc_call_timeout, client.delete_volume(req))
+            .await
+            .map_err(|_| error::Error::RpcTimeout)?
+            .map(|_| ())
+            .map_err(map_controller_grpc_error)
+    }
+
     pub async fn delete_volume(
         &self,
         socket_path: &str,
         volume_id: String,
         secrets: HashMap<String, String>,
     ) -> Result<(), error::Error> {
-        let req = DeleteVolumeRequest { volume_id, secrets };
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.delete_volume_endpoint(&ep, volume_id, secrets).await
+    }
 
-        let mut client = self.connect_controller_client(socket_path).await?;
-        timeout(self.timeouts.rpc_call_timeout, client.delete_volume(req))
+    pub async fn create_snapshot_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+        source_volume_id: String,
+        name: String,
+        parameters: HashMap<String, String>,
+        secrets: HashMap<String, String>,
+    ) -> Result<ProvisionedSnapshot, error::Error> {
+        validate_snapshot_name(&name)?;
+        validate_volume_id(&source_volume_id)?;
+        self.ensure_controller_capability_endpoint(
+            endpoint,
+            ControllerCapability::CreateDeleteSnapshot,
+        )
+        .await?;
+
+        let req = CreateSnapshotRequest {
+            source_volume_id,
+            name,
+            secrets,
+            parameters,
+        };
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        let response = timeout(self.timeouts.rpc_call_timeout, client.create_snapshot(req))
             .await
             .map_err(|_| error::Error::RpcTimeout)?
-            .map(|_| ())
-            .map_err(map_controller_grpc_error)
+            .map_err(map_snapshot_grpc_error)?
+            .into_inner();
+        snapshot_from_proto(response.snapshot)
     }
 
     pub async fn create_snapshot(
@@ -346,24 +728,34 @@ impl TugboatCsiOperator {
         parameters: HashMap<String, String>,
         secrets: HashMap<String, String>,
     ) -> Result<ProvisionedSnapshot, error::Error> {
-        validate_snapshot_name(&name)?;
-        validate_volume_id(&source_volume_id)?;
-        self.ensure_controller_capability(socket_path, ControllerCapability::CreateDeleteSnapshot)
-            .await?;
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.create_snapshot_endpoint(&ep, source_volume_id, name, parameters, secrets)
+            .await
+    }
 
-        let req = CreateSnapshotRequest {
-            source_volume_id,
-            name,
+    pub async fn delete_snapshot_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+        snapshot_id: String,
+        secrets: HashMap<String, String>,
+    ) -> Result<(), error::Error> {
+        validate_snapshot_id(&snapshot_id)?;
+        self.ensure_controller_capability_endpoint(
+            endpoint,
+            ControllerCapability::CreateDeleteSnapshot,
+        )
+        .await?;
+
+        let req = DeleteSnapshotRequest {
+            snapshot_id,
             secrets,
-            parameters,
         };
-        let mut client = self.connect_controller_client(socket_path).await?;
-        let response = timeout(self.timeouts.rpc_call_timeout, client.create_snapshot(req))
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        timeout(self.timeouts.rpc_call_timeout, client.delete_snapshot(req))
             .await
             .map_err(|_| error::Error::RpcTimeout)?
-            .map_err(map_snapshot_grpc_error)?
-            .into_inner();
-        snapshot_from_proto(response.snapshot)
+            .map(|_| ())
+            .map_err(map_snapshot_grpc_error)
     }
 
     pub async fn delete_snapshot(
@@ -372,31 +764,20 @@ impl TugboatCsiOperator {
         snapshot_id: String,
         secrets: HashMap<String, String>,
     ) -> Result<(), error::Error> {
-        validate_snapshot_id(&snapshot_id)?;
-        self.ensure_controller_capability(socket_path, ControllerCapability::CreateDeleteSnapshot)
-            .await?;
-
-        let req = DeleteSnapshotRequest {
-            snapshot_id,
-            secrets,
-        };
-        let mut client = self.connect_controller_client(socket_path).await?;
-        timeout(self.timeouts.rpc_call_timeout, client.delete_snapshot(req))
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.delete_snapshot_endpoint(&ep, snapshot_id, secrets)
             .await
-            .map_err(|_| error::Error::RpcTimeout)?
-            .map(|_| ())
-            .map_err(map_snapshot_grpc_error)
     }
 
-    pub async fn list_snapshots(
+    pub async fn list_snapshots_endpoint(
         &self,
-        socket_path: &str,
+        endpoint: &CsiEndpoint,
         snapshot_id: Option<String>,
         source_volume_id: Option<String>,
         paging: Option<ListSnapshotsPaging>,
         secrets: HashMap<String, String>,
     ) -> Result<ListedSnapshots, error::Error> {
-        self.ensure_controller_capability(socket_path, ControllerCapability::ListSnapshots)
+        self.ensure_controller_capability_endpoint(endpoint, ControllerCapability::ListSnapshots)
             .await?;
         let paging = paging.unwrap_or(ListSnapshotsPaging {
             max_entries: 0,
@@ -409,7 +790,7 @@ impl TugboatCsiOperator {
             snapshot_id: snapshot_id.unwrap_or_default(),
             secrets,
         };
-        let mut client = self.connect_controller_client(socket_path).await?;
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
         let response = timeout(self.timeouts.rpc_call_timeout, client.list_snapshots(req))
             .await
             .map_err(|_| error::Error::RpcTimeout)?
@@ -426,11 +807,102 @@ impl TugboatCsiOperator {
         })
     }
 
+    pub async fn list_snapshots(
+        &self,
+        socket_path: &str,
+        snapshot_id: Option<String>,
+        source_volume_id: Option<String>,
+        paging: Option<ListSnapshotsPaging>,
+        secrets: HashMap<String, String>,
+    ) -> Result<ListedSnapshots, error::Error> {
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.list_snapshots_endpoint(&ep, snapshot_id, source_volume_id, paging, secrets)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn controller_publish_checked(
+        &self,
+        endpoint: &CsiEndpoint,
+        volume_id: String,
+        node_id: String,
+        read_only: bool,
+        access_mode: CsiAccessMode,
+        access_type: CsiAccessType,
+        fs_type: Option<String>,
+        mount_flags: Vec<String>,
+        secrets: HashMap<String, String>,
+        volume_context: HashMap<String, String>,
+    ) -> Result<HashMap<String, String>, error::Error> {
+        let caps = self.controller_capabilities_endpoint(endpoint).await?;
+        if !caps.contains(&ControllerCapability::PublishUnpublishVolume) {
+            return Err(error::Error::UnsupportedControllerCapability(
+                ControllerCapability::PublishUnpublishVolume,
+            ));
+        }
+        let effective_read_only =
+            read_only && caps.contains(&ControllerCapability::PublishReadonly);
+        let req = ControllerPublishVolumeRequest {
+            volume_id,
+            node_id,
+            volume_capability: Some(volume_capability(
+                access_mode,
+                access_type,
+                fs_type,
+                mount_flags,
+            )),
+            readonly: effective_read_only,
+            secrets,
+            volume_context,
+        };
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        let response = timeout(
+            self.timeouts.rpc_call_timeout,
+            client.controller_publish_volume(req),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map_err(map_controller_grpc_error)?
+        .into_inner();
+        Ok(response.publish_context)
+    }
+
+    pub async fn controller_unpublish_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+        volume_id: String,
+        node_id: String,
+        secrets: HashMap<String, String>,
+    ) -> Result<(), error::Error> {
+        let req = ControllerUnpublishVolumeRequest {
+            volume_id,
+            node_id,
+            secrets,
+        };
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
+        timeout(
+            self.timeouts.rpc_call_timeout,
+            client.controller_unpublish_volume(req),
+        )
+        .await
+        .map_err(|_| error::Error::RpcTimeout)?
+        .map(|_| ())
+        .map_err(map_controller_grpc_error)
+    }
+
     pub async fn controller_capabilities(
         &self,
         socket_path: &str,
     ) -> Result<Vec<ControllerCapability>, error::Error> {
-        let mut client = self.connect_controller_client(socket_path).await?;
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.controller_capabilities_endpoint(&ep).await
+    }
+
+    pub async fn controller_capabilities_endpoint(
+        &self,
+        endpoint: &CsiEndpoint,
+    ) -> Result<Vec<ControllerCapability>, error::Error> {
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
         let response = match timeout(
             self.timeouts.rpc_call_timeout,
             client.controller_get_capabilities(ControllerGetCapabilitiesRequest {}),
@@ -450,6 +922,9 @@ impl TugboatCsiOperator {
                 Some(controller_service_capability::Type::Rpc(rpc)) => {
                     match ControllerServiceCapabilityType::try_from(rpc.r#type).ok()? {
                         ControllerServiceCapabilityType::Unknown => None,
+                        ControllerServiceCapabilityType::CreateDeleteVolume => {
+                            Some(ControllerCapability::CreateDeleteVolume)
+                        }
                         ControllerServiceCapabilityType::PublishUnpublishVolume => {
                             Some(ControllerCapability::PublishUnpublishVolume)
                         }
@@ -468,6 +943,12 @@ impl TugboatCsiOperator {
                         ControllerServiceCapabilityType::CloneVolume => {
                             Some(ControllerCapability::CloneVolume)
                         }
+                        ControllerServiceCapabilityType::GetCapacity => {
+                            Some(ControllerCapability::GetCapacity)
+                        }
+                        ControllerServiceCapabilityType::ListVolumes => {
+                            Some(ControllerCapability::ListVolumes)
+                        }
                         _ => None,
                     }
                 }
@@ -476,12 +957,12 @@ impl TugboatCsiOperator {
             .collect())
     }
 
-    async fn ensure_controller_capability(
+    async fn ensure_controller_capability_endpoint(
         &self,
-        socket_path: &str,
+        endpoint: &CsiEndpoint,
         capability: ControllerCapability,
     ) -> Result<(), error::Error> {
-        let capabilities = self.controller_capabilities(socket_path).await?;
+        let capabilities = self.controller_capabilities_endpoint(endpoint).await?;
         if capabilities.contains(&capability) {
             Ok(())
         } else {
@@ -553,9 +1034,9 @@ impl TugboatCsiOperator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn controller_expand(
+    pub async fn controller_expand_endpoint(
         &self,
-        socket_path: &str,
+        endpoint: &CsiEndpoint,
         volume_id: String,
         capacity_bytes: i64,
         access_mode: CsiAccessMode,
@@ -581,7 +1062,7 @@ impl TugboatCsiOperator {
             )),
         };
 
-        let mut client = self.connect_controller_client(socket_path).await?;
+        let mut client = self.connect_controller_endpoint_client(endpoint).await?;
         let response = timeout(
             self.timeouts.rpc_call_timeout,
             client.controller_expand_volume(req),
@@ -594,6 +1075,32 @@ impl TugboatCsiOperator {
             capacity_bytes: response.capacity_bytes,
             node_expansion_required: response.node_expansion_required,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn controller_expand(
+        &self,
+        socket_path: &str,
+        volume_id: String,
+        capacity_bytes: i64,
+        access_mode: CsiAccessMode,
+        access_type: CsiAccessType,
+        fs_type: Option<String>,
+        mount_flags: Vec<String>,
+        secrets: HashMap<String, String>,
+    ) -> Result<ControllerExpandedVolume, error::Error> {
+        let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+        self.controller_expand_endpoint(
+            &ep,
+            volume_id,
+            capacity_bytes,
+            access_mode,
+            access_type,
+            fs_type,
+            mount_flags,
+            secrets,
+        )
+        .await
     }
 
     pub async fn node_capabilities(
@@ -828,6 +1335,7 @@ impl TugboatCsiOperator {
         access_mode: CsiAccessMode,
         access_type: CsiAccessType,
         fs_type: Option<String>,
+        mount_flags: Vec<String>,
         secrets: HashMap<String, String>,
     ) -> Result<i64, error::Error> {
         validate_required_capacity_bytes(capacity_bytes)?;
@@ -844,7 +1352,7 @@ impl TugboatCsiOperator {
                 access_mode,
                 access_type,
                 fs_type,
-                Vec::new(),
+                mount_flags,
             )),
             secrets,
         };
@@ -868,12 +1376,26 @@ fn volume_capability(
     fs_type: Option<String>,
     mount_flags: Vec<String>,
 ) -> VolumeCapability {
+    volume_capability_with_group(access_mode, access_type, fs_type, mount_flags, None)
+}
+
+fn volume_capability_with_group(
+    access_mode: CsiAccessMode,
+    access_type: CsiAccessType,
+    fs_type: Option<String>,
+    mount_flags: Vec<String>,
+    volume_mount_group: Option<String>,
+) -> VolumeCapability {
     VolumeCapability {
         access_mode: Some(AccessMode {
             mode: match access_mode {
                 CsiAccessMode::ReadOnlyMany => Mode::MultiNodeReaderOnly,
                 CsiAccessMode::ReadWriteOnce => Mode::SingleNodeWriter,
                 CsiAccessMode::ReadWriteMany => Mode::MultiNodeMultiWriter,
+                CsiAccessMode::ReadWriteOncePod => Mode::SingleNodeSingleWriter,
+                CsiAccessMode::SingleNodeMultiWriter => Mode::SingleNodeMultiWriter,
+                CsiAccessMode::SingleNodeReaderOnly => Mode::SingleNodeReaderOnly,
+                CsiAccessMode::MultiNodeSingleWriter => Mode::MultiNodeSingleWriter,
             } as i32,
         }),
         access_type: Some(match access_type {
@@ -881,65 +1403,42 @@ fn volume_capability(
             CsiAccessType::Filesystem => AccessType::Mount(MountVolume {
                 fs_type: fs_type.unwrap_or_default(),
                 mount_flags,
-                volume_mount_group: String::new(),
+                volume_mount_group: volume_mount_group.unwrap_or_default(),
             }),
         }),
     }
 }
 
-fn topology_requirement(topologies: Vec<HashMap<String, String>>) -> Option<TopologyRequirement> {
-    let topologies = topologies
+fn topology_requirement_split(
+    requisite: Vec<HashMap<String, String>>,
+    preferred: Vec<HashMap<String, String>>,
+) -> Option<TopologyRequirement> {
+    let requisite: Vec<Topology> = requisite
         .into_iter()
         .filter(|segments| !segments.is_empty())
         .map(|segments| Topology { segments })
-        .collect::<Vec<_>>();
-    if topologies.is_empty() {
+        .collect();
+    let preferred: Vec<Topology> = preferred
+        .into_iter()
+        .filter(|segments| !segments.is_empty())
+        .map(|segments| Topology { segments })
+        .collect();
+    if requisite.is_empty() && preferred.is_empty() {
         return None;
     }
     Some(TopologyRequirement {
-        requisite: topologies.clone(),
-        preferred: topologies,
+        requisite,
+        preferred,
     })
 }
 
-async fn connect_channel_once(
-    socket_path: &str,
-    socket_connect_timeout: Duration,
-) -> Result<Channel, error::Error> {
-    let socket_path = socket_path.to_string();
-    let endpoint =
-        Endpoint::try_from("http://localhost").expect("static tonic endpoint should be valid");
-    let connect_fut = endpoint.connect_with_connector(service_fn(move |_: Uri| {
-        let socket_path = socket_path.clone();
-        async move {
-            let stream = UnixStream::connect(socket_path).await?;
-            Ok::<_, io::Error>(TokioIo::new(stream))
-        }
-    }));
-    timeout(socket_connect_timeout, connect_fut)
-        .await
-        .map_err(|_| error::Error::SocketConnectionTimeout)?
-        .map_err(error::Error::GrpcTransport)
-}
-
+#[cfg(test)]
 fn normalize_socket_path(socket_path: &str) -> Result<String, error::Error> {
-    let trimmed = socket_path.trim();
-    let normalized = if let Some(path) = trimmed.strip_prefix("unix://") {
-        path
-    } else if trimmed.contains("://") {
-        return Err(error::Error::InvalidSocketPath(socket_path.to_string()));
-    } else {
-        trimmed
-    };
-
-    if normalized.is_empty() {
-        return Err(error::Error::InvalidSocketPath(socket_path.to_string()));
+    let ep = CsiEndpoint::from_uri(socket_path, None, false)?;
+    match ep.parse_kind()? {
+        endpoint::EndpointKind::Unix(path) => Ok(path),
+        _ => Err(error::Error::InvalidSocketPath(socket_path.to_string())),
     }
-    if !Path::new(normalized).is_absolute() {
-        return Err(error::Error::InvalidSocketPath(socket_path.to_string()));
-    }
-
-    Ok(normalized.to_string())
 }
 
 fn validate_volume_name(name: &str) -> Result<(), error::Error> {
@@ -991,13 +1490,28 @@ fn validate_required_capacity_bytes(capacity_bytes: i64) -> Result<(), error::Er
     Ok(())
 }
 
+fn map_rpc_error(operation: &str, error: tonic::Status) -> error::Error {
+    match error.code() {
+        Code::DeadlineExceeded => error::Error::RpcTimeout,
+        _ => error::Error::Rpc {
+            operation: operation.to_string(),
+            code: error.code(),
+            message: error.message().to_string(),
+        },
+    }
+}
+
 fn map_grpc_error(error: tonic::Status) -> error::Error {
     match error.code() {
         Code::DeadlineExceeded => error::Error::RpcTimeout,
         Code::AlreadyExists => error::Error::TargetPathAlreadyExists,
         Code::NotFound => error::Error::TargetPathNotFound,
         Code::FailedPrecondition => error::Error::FailedPrecondition,
-        _ => error::Error::Grpc(error),
+        _ => error::Error::Rpc {
+            operation: "Node".to_string(),
+            code: error.code(),
+            message: error.message().to_string(),
+        },
     }
 }
 
@@ -1007,7 +1521,11 @@ fn map_controller_grpc_error(error: tonic::Status) -> error::Error {
         Code::AlreadyExists => error::Error::VolumeAlreadyExists,
         Code::NotFound => error::Error::VolumeNotFound,
         Code::FailedPrecondition => error::Error::FailedPrecondition,
-        _ => error::Error::Grpc(error),
+        _ => error::Error::Rpc {
+            operation: "Controller".to_string(),
+            code: error.code(),
+            message: error.message().to_string(),
+        },
     }
 }
 
@@ -1017,7 +1535,11 @@ fn map_snapshot_grpc_error(error: tonic::Status) -> error::Error {
         Code::AlreadyExists => error::Error::SnapshotAlreadyExists,
         Code::NotFound => error::Error::SnapshotNotFound,
         Code::FailedPrecondition => error::Error::FailedPrecondition,
-        _ => error::Error::Grpc(error),
+        _ => error::Error::Rpc {
+            operation: "Snapshot".to_string(),
+            code: error.code(),
+            message: error.message().to_string(),
+        },
     }
 }
 

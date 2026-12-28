@@ -27,3 +27,5 @@ tokio = { workspace = true, features = ["process", "fs", "io-util", "macros", "r
 thiserror.workspace = true
 
 tracing.workspace = true
+
+nix = { workspace = true, features = ["fs", "user"] }

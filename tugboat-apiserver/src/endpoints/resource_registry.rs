@@ -19,6 +19,7 @@ use crate::endpoints::v1_authorization;
 use crate::endpoints::v1_coordination;
 use crate::endpoints::v1_core;
 use crate::endpoints::v1_snapshot;
+use crate::endpoints::v1_storage;
 use std::ops::Deref;
 use tugboat_resources::StaticResource;
 use tugboat_resources::manifests::apiextensions::v1::CustomResourceDefinition;
@@ -35,6 +36,7 @@ use tugboat_resources::manifests::core::v1::{
 use tugboat_resources::manifests::snapshot::v1::{
     VolumeSnapshot, VolumeSnapshotClass, VolumeSnapshotContent,
 };
+use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
 use tugboat_resources::resource_api;
 use tugboat_resources::resource_api::ResourceApiDescriptor as ResourceMetadataDescriptor;
 use utoipa_actix_web::service_config::ServiceConfig;
@@ -169,6 +171,18 @@ pub(crate) fn all_resource_apis() -> &'static [ResourceApiDescriptor] {
             ResourceApiDescriptor::new::<ShipSnapshot>(
                 &resource_api::SHIP_SNAPSHOT,
                 v1_snapshot::register_ship_snapshot,
+            ),
+            ResourceApiDescriptor::new::<CsiDriver>(
+                &resource_api::CSI_DRIVER,
+                v1_storage::register_csi_driver,
+            ),
+            ResourceApiDescriptor::new::<CsiNode>(
+                &resource_api::CSI_NODE,
+                v1_storage::register_csi_node,
+            ),
+            ResourceApiDescriptor::new::<VolumeAttachment>(
+                &resource_api::VOLUME_ATTACHMENT,
+                v1_storage::register_volume_attachment,
             ),
         ]
     })

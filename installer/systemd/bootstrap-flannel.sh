@@ -148,14 +148,7 @@ create_cluster_network_class() {
     "name": "${NETWORK_CLASS_NAME}"
   },
   "spec": {
-    "cniPlugin": "flannel",
-    "flannel": {
-      "subnetFile": "${FLANNEL_SUBNET_FILE}",
-      "dataDir": "${FLANNEL_DATA_DIR}",
-      "hairpinMode": true,
-      "defaultGateway": true
-    },
-    "subnet": "${NETWORK_SUBNET}"
+    "cniConfig": "{\"cniVersion\":\"1.0.0\",\"name\":\"flannel\",\"plugins\":[{\"type\":\"flannel\",\"subnetFile\":\"${FLANNEL_SUBNET_FILE}\",\"dataDir\":\"${FLANNEL_DATA_DIR}\",\"delegate\":{\"hairpinMode\":true,\"isDefaultGateway\":true}}]}"
   }
 }
 JSON

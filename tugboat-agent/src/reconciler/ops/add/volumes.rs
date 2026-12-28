@@ -118,6 +118,9 @@ impl ShipReconciler {
                     volume.source.read_only,
                 )?;
                 let secrets = self.resolve_csi_secrets(volume).await?;
+                let publish_context = self
+                    .wait_for_volume_attachment(&volume.volume_name, &volume.source.driver)
+                    .await?;
 
                 let published = match self
                     .csi
@@ -130,6 +133,7 @@ impl ShipReconciler {
                         &volume.claim,
                         &volume.source,
                         &secrets,
+                        publish_context,
                     )
                     .await
                 {
@@ -259,5 +263,62 @@ impl ShipReconciler {
         }
 
         Ok(vm_volumes)
+    }
+
+    async fn wait_for_volume_attachment(
+        &self,
+        pv_name: &str,
+        driver_name: &str,
+    ) -> Result<HashMap<String, String>, ReconcileError> {
+        use tugboat_client::Api;
+        use tugboat_resources::manifests::storage::v1::{
+            CsiDriver, VolumeAttachment, deterministic_attachment_name,
+        };
+
+        let driver_api: Api<CsiDriver> = Api::all(self.client.clone());
+        let attach_required = driver_api
+            .get(driver_name)
+            .await?
+            .and_then(|d| d.spec)
+            .and_then(|s| s.attach_required)
+            .unwrap_or(true);
+        if !attach_required {
+            return Ok(HashMap::new());
+        }
+
+        let va_name = deterministic_attachment_name(&self.node_name, driver_name, pv_name);
+        let va_api: Api<VolumeAttachment> = Api::all(self.client.clone());
+        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(30);
+        loop {
+            if let Some(va) = va_api.get(&va_name).await?
+                && va
+                    .object_meta
+                    .as_ref()
+                    .and_then(|m| m.deletion_timestamp.as_ref())
+                    .is_none()
+                && let Some(status) = va.status
+            {
+                if status.attached {
+                    return Ok(status.attachment_metadata);
+                }
+                if let Some(err) = status.attach_error {
+                    return Err(ReconcileError::Csi(crate::csi::CsiError::Io(
+                        std::io::Error::other(format!(
+                            "VolumeAttachment '{va_name}' attach failed: {}",
+                            err.message
+                        )),
+                    )));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ReconcileError::Csi(crate::csi::CsiError::Io(
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out waiting for VolumeAttachment '{va_name}' to attach"),
+                    ),
+                )));
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+        }
     }
 }

@@ -89,6 +89,8 @@ fn default_filter_plugins() -> Vec<String> {
         "StorageFit".to_string(),
         "StorageBindingReady".to_string(),
         "VolumeTopology".to_string(),
+        "CsiDriverFit".to_string(),
+        "NodeVolumeLimits".to_string(),
         "NodeAffinity".to_string(),
         "ShipAffinity".to_string(),
         "TopologySpread".to_string(),

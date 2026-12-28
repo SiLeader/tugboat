@@ -16,15 +16,15 @@ use crate::config::TopologyConfig;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::str::FromStr;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use tugboat_client::{Api, TugboatClient};
 use tugboat_cni_operator::CniOperatorConfig;
 use tugboat_resources::manifests::core::v1::{
-    Node, NodeCniPluginStatus, NodeCondition, NodeImageStatus, NodeOvercommitSpec, NodeResource,
-    NodeSpec, NodeStatus,
+    Node, NodeCniNetworkStatus, NodeCniPluginStatus, NodeCondition, NodeImageStatus,
+    NodeOvercommitSpec, NodeResource, NodeSpec, NodeStatus,
 };
 use tugboat_resources::manifests::meta::v1::{ObjectMeta, Time};
 use tugboat_resources::{
@@ -41,10 +41,6 @@ const CGROUP_V1_CPU_QUOTA_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_quota_us";
 const CGROUP_V1_CPU_PERIOD_PATH: &str = "/sys/fs/cgroup/cpu/cpu.cfs_period_us";
 const CGROUP_V1_MEMORY_LIMIT_PATH: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
 const CGROUP_V1_MEMORY_UNLIMITED_THRESHOLD: u64 = 1 << 60;
-const DEFAULT_FLANNEL_SUBNET_FILE: &str = "/run/flannel/subnet.env";
-const DEFAULT_FLANNEL_DATA_DIR: &str = "/var/lib/cni/flannel";
-const REQUIRED_CNI_PLUGINS: [&str; 2] = ["bridge", "loopback"];
-const OPTIONAL_CNI_PLUGINS: [&str; 2] = ["flannel", "portmap"];
 
 #[derive(Debug, Deserialize)]
 struct ImageCacheMetadata {
@@ -310,57 +306,73 @@ fn build_node_status(
     cni: &CniOperatorConfig,
     image_cache_dir: &str,
 ) -> Result<NodeStatus, io::Error> {
-    build_node_status_with_flannel_paths(
-        cni,
-        Path::new(image_cache_dir),
-        Path::new(DEFAULT_FLANNEL_SUBNET_FILE),
-        Path::new(DEFAULT_FLANNEL_DATA_DIR),
-    )
+    build_node_status_with_paths(cni, Path::new(image_cache_dir))
 }
 
-fn build_node_status_with_flannel_paths(
+fn build_node_status_with_paths(
     cni: &CniOperatorConfig,
     image_cache_dir: &Path,
-    flannel_subnet_file: &Path,
-    flannel_data_dir: &Path,
 ) -> Result<NodeStatus, io::Error> {
-    let mut cni_plugins = REQUIRED_CNI_PLUGINS
-        .iter()
-        .map(|plugin| probe_plugin_binary(cni.bin_dir(), plugin))
-        .collect::<Result<Vec<_>, _>>()?;
-    cni_plugins.push(probe_flannel_plugin(
-        cni.bin_dir(),
-        flannel_subnet_file,
-        flannel_data_dir,
-    )?);
-    cni_plugins.extend(
-        OPTIONAL_CNI_PLUGINS[1..]
-            .iter()
-            .map(|plugin| probe_plugin_binary(cni.bin_dir(), plugin))
-            .collect::<Result<Vec<_>, _>>()?,
-    );
+    let discovered_plugins = tugboat_cni_operator::discover_plugin_binaries(cni.bin_dir())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let plugin_set: std::collections::BTreeSet<&str> =
+        discovered_plugins.iter().map(String::as_str).collect();
 
-    let missing_required = cni_plugins
+    let cni_plugins: Vec<NodeCniPluginStatus> = discovered_plugins
         .iter()
-        .filter(|plugin| {
-            REQUIRED_CNI_PLUGINS.contains(&plugin.name.as_str()) && !plugin.ready.unwrap_or(false)
+        .map(|plugin| NodeCniPluginStatus {
+            name: plugin.clone(),
+            ready: Some(true),
+            message: format!("Found executable plugin binary in '{}'.", cni.bin_dir()),
         })
-        .map(|plugin| plugin.name.clone())
-        .collect::<Vec<_>>();
+        .collect();
 
+    let discovered_networks = tugboat_cni_operator::discover_networks(cni.config_dir())
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    let cni_networks: Vec<NodeCniNetworkStatus> = discovered_networks
+        .into_iter()
+        .map(|net| {
+            let missing: Vec<String> = net
+                .plugins
+                .iter()
+                .filter(|p| !plugin_set.contains(p.as_str()))
+                .cloned()
+                .collect();
+            let ready = missing.is_empty();
+            let message = if ready {
+                format!("All required plugins present ({}).", net.plugins.join(", "))
+            } else {
+                format!("Missing plugin binaries: {}.", missing.join(", "))
+            };
+            NodeCniNetworkStatus {
+                name: net.conflist.name,
+                file_name: net.file_name,
+                cni_version: net.conflist.cni_version,
+                plugins: net.plugins,
+                ready,
+                message,
+            }
+        })
+        .collect();
+
+    let has_loopback = plugin_set.contains("loopback");
     let condition = NodeCondition {
         r#type: "CniReady".to_string(),
-        status: if missing_required.is_empty() {
+        status: if has_loopback {
             "True".to_string()
         } else {
             "False".to_string()
         },
-        message: if missing_required.is_empty() {
-            "Required CNI plugins are available on this node.".to_string()
+        message: if has_loopback {
+            format!(
+                "Discovered {} CNI plugin binary(ies) and {} network config(s).",
+                cni_plugins.len(),
+                cni_networks.len()
+            )
         } else {
             format!(
-                "Missing required CNI plugins: {}",
-                missing_required.join(", ")
+                "Missing required CNI 'loopback' plugin binary in '{}'.",
+                cni.bin_dir()
             )
         },
         timestamp: Some(Time::now()),
@@ -370,6 +382,7 @@ fn build_node_status_with_flannel_paths(
         conditions: vec![condition],
         cni_plugins,
         images: probe_cached_images(image_cache_dir)?,
+        cni_networks,
     })
 }
 
@@ -479,108 +492,6 @@ fn cached_image_status(
     };
     let size_bytes = i64::try_from(metadata.len()).ok().filter(|size| *size > 0);
     Ok(Some(NodeImageStatus { image, size_bytes }))
-}
-
-fn probe_plugin_binary(bin_dir: &str, plugin: &str) -> Result<NodeCniPluginStatus, io::Error> {
-    let binary = PathBuf::from(bin_dir).join(plugin);
-    let ready = binary.try_exists()?;
-    Ok(NodeCniPluginStatus {
-        name: plugin.to_string(),
-        ready: Some(ready),
-        message: if ready {
-            format!("Found plugin binary at '{}'.", binary.display())
-        } else {
-            format!("Missing plugin binary at '{}'.", binary.display())
-        },
-    })
-}
-
-fn probe_flannel_plugin(
-    bin_dir: &str,
-    subnet_file: &Path,
-    data_dir: &Path,
-) -> Result<NodeCniPluginStatus, io::Error> {
-    let binary = PathBuf::from(bin_dir).join("flannel");
-    let binary_ready = binary.try_exists()?;
-    let subnet_ready = subnet_file.try_exists()?;
-    let data_dir_ready = data_dir.try_exists()?;
-    let subnet_content_ready = if subnet_ready {
-        validate_flannel_subnet_file(subnet_file)?
-    } else {
-        false
-    };
-    // Flannel CNI can initialize without a pre-created data dir; requiring it
-    // here can incorrectly mark otherwise healthy nodes as not ready.
-    let ready = binary_ready && subnet_ready && subnet_content_ready;
-
-    let mut missing = Vec::new();
-    if !binary_ready {
-        missing.push(format!("plugin binary '{}'", binary.display()));
-    }
-    if !subnet_ready {
-        missing.push(format!("subnet file '{}'", subnet_file.display()));
-    } else if !subnet_content_ready {
-        missing.push(format!(
-            "valid FLANNEL_NETWORK CIDR in '{}'",
-            subnet_file.display()
-        ));
-    }
-    Ok(NodeCniPluginStatus {
-        name: "flannel".to_string(),
-        ready: Some(ready),
-        message: if ready {
-            if data_dir_ready {
-                format!(
-                    "Found flannel plugin binary and runtime state ('{}', '{}').",
-                    subnet_file.display(),
-                    data_dir.display()
-                )
-            } else {
-                format!(
-                    "Found flannel plugin binary and subnet file '{}'; optional data dir '{}' is not present yet.",
-                    subnet_file.display(),
-                    data_dir.display()
-                )
-            }
-        } else {
-            format!("Missing flannel prerequisites: {}.", missing.join(", "))
-        },
-    })
-}
-
-fn validate_flannel_subnet_file(subnet_file: &Path) -> Result<bool, io::Error> {
-    let content = std::fs::read_to_string(subnet_file)?;
-    let network = content
-        .lines()
-        .map(str::trim)
-        .find_map(|line| line.strip_prefix("FLANNEL_NETWORK=").map(str::trim));
-
-    Ok(network.is_some_and(is_valid_cidr))
-}
-
-fn is_valid_cidr(value: &str) -> bool {
-    let mut parts = value.split('/');
-    let Some(ip) = parts.next() else {
-        return false;
-    };
-    let Some(prefix) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-
-    let Ok(ip) = ip.parse::<std::net::IpAddr>() else {
-        return false;
-    };
-    let Ok(prefix) = prefix.parse::<u8>() else {
-        return false;
-    };
-
-    match ip {
-        std::net::IpAddr::V4(_) => prefix <= 32,
-        std::net::IpAddr::V6(_) => prefix <= 128,
-    }
 }
 
 fn detect_node_capacity() -> Result<NodeCapacity, io::Error> {
@@ -717,6 +628,7 @@ fn parse_mem_total_bytes(meminfo: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn build_node_sets_runtime_class_label_when_configured() {
@@ -883,114 +795,69 @@ mod tests {
     }
 
     #[test]
-    fn build_node_status_reports_missing_required_plugins() {
-        let base = test_dir("missing-required");
+    fn build_node_status_reports_missing_loopback_plugin() {
+        let base = test_dir("missing-loopback");
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let config = test_cni_config(&bin);
-        let subnet = base.join("subnet.env");
-        let data_dir = base.join("flannel");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(&subnet, "FLANNEL_NETWORK=10.244.0.0/16").unwrap();
 
         let images = base.join("images");
-        let status =
-            build_node_status_with_flannel_paths(&config, &images, &subnet, &data_dir).unwrap();
+        let status = build_node_status_with_paths(&config, &images).unwrap();
         let condition = status.conditions.first().expect("condition should exist");
 
         assert_eq!(condition.r#type, "CniReady");
         assert_eq!(condition.status, "False");
-        assert!(condition.message.contains("bridge"));
         assert!(condition.message.contains("loopback"));
 
         cleanup_test_dir(&base);
     }
 
     #[test]
-    fn build_node_status_reports_flannel_prerequisites() {
-        let base = test_dir("flannel-prerequisites");
+    fn build_node_status_discovers_arbitrary_plugins_and_networks() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = test_dir("dynamic-discovery");
         let bin = base.join("bin");
+        let conf = bin.join("config");
         std::fs::create_dir_all(&bin).unwrap();
-        for plugin in ["bridge", "loopback", "flannel", "portmap"] {
-            std::fs::write(bin.join(plugin), "").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(&conf).unwrap();
+        for plugin in ["loopback", "calico", "portmap"] {
+            let p = bin.join(plugin);
+            std::fs::write(&p, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let subnet = base.join("subnet.env");
-        let data_dir = base.join("flannel");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(&subnet, "FLANNEL_NETWORK=10.244.0.0/16").unwrap();
+        std::fs::write(
+            conf.join("10-calico.conflist"),
+            r#"{"cniVersion":"0.3.1","name":"k8s-pod-network","plugins":[{"type":"calico"},{"type":"portmap"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            conf.join("20-missing.conflist"),
+            r#"{"cniVersion":"1.0.0","name":"cilium-net","plugins":[{"type":"cilium-cni"}]}"#,
+        )
+        .unwrap();
 
         let config = test_cni_config(&bin);
         let images = base.join("images");
-        let status =
-            build_node_status_with_flannel_paths(&config, &images, &subnet, &data_dir).unwrap();
+        let status = build_node_status_with_paths(&config, &images).unwrap();
 
-        let flannel = status
-            .cni_plugins
-            .iter()
-            .find(|plugin| plugin.name == "flannel")
-            .expect("flannel plugin should exist");
-        let ready = flannel.ready.expect("flannel readiness should be present");
-
-        assert!(ready);
-        assert!(flannel.message.contains("runtime state"));
         assert_eq!(status.conditions[0].status, "True");
-
-        cleanup_test_dir(&base);
-    }
-
-    #[test]
-    fn build_node_status_reports_invalid_flannel_subnet_file() {
-        let base = test_dir("flannel-invalid-subnet");
-        let bin = base.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        for plugin in ["bridge", "loopback", "flannel", "portmap"] {
-            std::fs::write(bin.join(plugin), "").unwrap();
-        }
-        let subnet = base.join("subnet.env");
-        let data_dir = base.join("flannel");
-        std::fs::create_dir_all(&data_dir).unwrap();
-        std::fs::write(&subnet, "FLANNEL_NETWORK=not-a-cidr").unwrap();
-
-        let config = test_cni_config(&bin);
-        let images = base.join("images");
-        let status =
-            build_node_status_with_flannel_paths(&config, &images, &subnet, &data_dir).unwrap();
-
-        let flannel = status
-            .cni_plugins
+        assert_eq!(status.cni_plugins.len(), 3);
+        assert_eq!(status.cni_networks.len(), 2);
+        let calico = status
+            .cni_networks
             .iter()
-            .find(|plugin| plugin.name == "flannel")
-            .expect("flannel plugin should exist");
-        assert_eq!(flannel.ready, Some(false));
-        assert!(flannel.message.contains("FLANNEL_NETWORK CIDR"));
-
-        cleanup_test_dir(&base);
-    }
-
-    #[test]
-    fn build_node_status_allows_missing_flannel_data_dir() {
-        let base = test_dir("flannel-missing-data-dir");
-        let bin = base.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        for plugin in ["bridge", "loopback", "flannel", "portmap"] {
-            std::fs::write(bin.join(plugin), "").unwrap();
-        }
-        let subnet = base.join("subnet.env");
-        let data_dir = base.join("flannel");
-        std::fs::write(&subnet, "FLANNEL_NETWORK=10.244.0.0/16").unwrap();
-
-        let config = test_cni_config(&bin);
-        let images = base.join("images");
-        let status =
-            build_node_status_with_flannel_paths(&config, &images, &subnet, &data_dir).unwrap();
-
-        let flannel = status
-            .cni_plugins
+            .find(|n| n.name == "k8s-pod-network")
+            .unwrap();
+        assert!(calico.ready);
+        let missing = status
+            .cni_networks
             .iter()
-            .find(|plugin| plugin.name == "flannel")
-            .expect("flannel plugin should exist");
-        assert_eq!(flannel.ready, Some(true));
-        assert!(flannel.message.contains("optional data dir"));
+            .find(|n| n.name == "cilium-net")
+            .unwrap();
+        assert!(!missing.ready);
+        assert!(missing.message.contains("cilium-cni"));
 
         cleanup_test_dir(&base);
     }

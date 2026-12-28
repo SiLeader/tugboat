@@ -24,7 +24,6 @@ use actix_web::dev::{Payload, Service, ServiceRequest, ServiceResponse, Transfor
 use actix_web::http::Method;
 use actix_web::web::Bytes;
 use actix_web::{HttpMessage, HttpRequest};
-use chrono::SecondsFormat;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::future::{Future, Ready, ready};
@@ -106,7 +105,7 @@ pub(crate) struct ResponseStatus {
 struct RequestContext {
     audit_id: String,
     level: AuditLevel,
-    received_at: chrono::DateTime<chrono::Utc>,
+    received_at: jiff::Timestamp,
     received_at_instant: Instant,
     request_uri: String,
     verb: String,
@@ -667,7 +666,7 @@ where
             }
 
             let audit_id = Uuid::new_v4().to_string();
-            let received_at = chrono::Utc::now();
+            let received_at = jiff::Timestamp::now();
             let received_at_instant = Instant::now();
             let user_agent = req
                 .headers()
@@ -978,7 +977,7 @@ fn emit_completion<B>(body: &mut CapturedBody<B>) {
         None
     };
 
-    let stage_timestamp = chrono::Utc::now();
+    let stage_timestamp = jiff::Timestamp::now();
     let elapsed_us = completion.context.received_at_instant.elapsed().as_micros();
     annotations.insert(
         "audit.tugboat.cloud/latency-microseconds".to_string(),
@@ -1002,11 +1001,8 @@ fn emit_completion<B>(body: &mut CapturedBody<B>) {
         },
         request_object,
         response_object,
-        request_received_timestamp: completion
-            .context
-            .received_at
-            .to_rfc3339_opts(SecondsFormat::Micros, true),
-        stage_timestamp: stage_timestamp.to_rfc3339_opts(SecondsFormat::Micros, true),
+        request_received_timestamp: format!("{:.6}", completion.context.received_at),
+        stage_timestamp: format!("{stage_timestamp:.6}"),
         annotations,
     };
     completion.sink.try_send(event);

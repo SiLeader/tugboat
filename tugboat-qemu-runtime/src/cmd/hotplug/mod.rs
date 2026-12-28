@@ -22,8 +22,8 @@ use tokio::net::UnixStream;
 use tracing::warn;
 use tugboat_runtime_common::config::load_config;
 use tugboat_vm_runtime_interface::hotplug::{
-    VmHotplugRequest, VmMemoryHotplugConfig, normalize_identifier_key, sanitize_identifier,
-    validate_and_normalize_hotplug_request,
+    VmHotplugRequest, VmMemoryHotplugConfig, normalize_identifier_key, qemu_block_node_name,
+    sanitize_identifier, validate_and_normalize_hotplug_request,
 };
 use tugboat_vm_runtime_interface::run::{VmNetworkConfig, VmVolumeConfig, VmVolumeKind};
 
@@ -95,7 +95,7 @@ async fn execute_rollback(qmp: &mut QmpClient, actions: Vec<HotplugRollback>) {
             }
             HotplugRollback::Volume(key) => {
                 let device_id = format!("dev-{key}");
-                let node_name = format!("blk-{key}");
+                let node_name = qemu_block_node_name(&key);
                 if let Err(e) = qmp
                     .execute("device_del", Some(json!({ "id": device_id })))
                     .await
@@ -244,15 +244,21 @@ async fn apply_memory_hotplug(
             let dimm_id = format!("dimm-{index}");
             let size = target.size - current;
 
-            qmp.execute(
-                "object-add",
-                Some(json!({
+            let mem_obj = if target.shared {
+                json!({
+                    "qom-type": "memory-backend-memfd",
+                    "id": backend_id,
+                    "size": size,
+                    "share": true,
+                })
+            } else {
+                json!({
                     "qom-type": "memory-backend-ram",
                     "id": backend_id,
                     "size": size,
-                })),
-            )
-            .await?;
+                })
+            };
+            qmp.execute("object-add", Some(mem_obj)).await?;
             if let Err(err) = qmp
                 .execute(
                     "device_add",
@@ -368,7 +374,7 @@ async fn apply_nic_add(qmp: &mut QmpClient, nic: &VmNetworkConfig) -> crate::Res
     if let Err(err) = qmp
         .execute(
             "device_add",
-            Some(nic_device_add_arguments(&key, &nic.mac_address)),
+            Some(nic_device_add_arguments(&key, &nic.mac_address, nic.mtu)),
         )
         .await
     {
@@ -399,10 +405,23 @@ async fn apply_volume_add(qmp: &mut QmpClient, volume: &VmVolumeConfig) -> crate
         ));
     }
 
+    tugboat_runtime_common::virtiofs::validate_volume_host_path(&volume.host_path)?;
+    let driver = detect_block_driver(&volume.host_path)?;
     let key = volume_key(&volume.host_path);
+    let format = if volume.format.is_empty() {
+        "raw"
+    } else {
+        volume.format.as_str()
+    };
     qmp.execute(
         "blockdev-add",
-        Some(blockdev_add_arguments(&key, &volume.host_path)),
+        Some(blockdev_add_arguments(
+            &key,
+            &volume.host_path,
+            volume.read_only,
+            driver,
+            format,
+        )),
     )
     .await?;
     if let Err(err) = qmp
@@ -412,7 +431,7 @@ async fn apply_volume_add(qmp: &mut QmpClient, volume: &VmVolumeConfig) -> crate
         let _ = qmp
             .execute(
                 "blockdev-del",
-                Some(json!({ "node-name": format!("blk-{key}") })),
+                Some(json!({ "node-name": qemu_block_node_name(&key) })),
             )
             .await;
         return Err(err);
@@ -424,7 +443,7 @@ async fn apply_volume_add(qmp: &mut QmpClient, volume: &VmVolumeConfig) -> crate
 async fn apply_volume_remove(qmp: &mut QmpClient, id: &str) -> crate::Result<()> {
     let key = normalize_identifier_key(id, &["dev-", "blk-"]);
     let device_id = format!("dev-{key}");
-    let node_name = format!("blk-{key}");
+    let node_name = qemu_block_node_name(&key);
     qmp.execute("device_del", Some(json!({ "id": device_id.clone() })))
         .await?;
     qmp.wait_for_device_deleted(&device_id).await?;
@@ -470,22 +489,48 @@ fn netdev_add_arguments(key: &str, iface_name: &str) -> Value {
     })
 }
 
-fn nic_device_add_arguments(key: &str, mac_address: &str) -> Value {
-    json!({
+fn nic_device_add_arguments(key: &str, mac_address: &str, mtu: Option<u16>) -> Value {
+    let mut obj = json!({
         "driver": "virtio-net-pci",
         "id": format!("nic-{key}"),
         "netdev": format!("net-{key}"),
         "mac": mac_address,
+    });
+    if let (Some(mtu), Some(map)) = (mtu, obj.as_object_mut()) {
+        map.insert("host_mtu".to_string(), json!(mtu));
+    }
+    obj
+}
+
+fn detect_block_driver(host_path: &str) -> crate::Result<&'static str> {
+    use std::os::unix::fs::FileTypeExt;
+    let meta = std::fs::metadata(host_path).map_err(|e| {
+        crate::Error::ActionFailed(format!(
+            "failed to stat block volume path '{host_path}': {e}"
+        ))
+    })?;
+    Ok(if meta.file_type().is_block_device() {
+        "host_device"
+    } else {
+        "file"
     })
 }
 
-fn blockdev_add_arguments(key: &str, host_path: &str) -> Value {
+fn blockdev_add_arguments(
+    key: &str,
+    host_path: &str,
+    read_only: bool,
+    driver: &str,
+    format: &str,
+) -> Value {
     json!({
-        "driver": "raw",
-        "node-name": format!("blk-{key}"),
+        "driver": format,
+        "node-name": qemu_block_node_name(key),
+        "read-only": read_only,
         "file": {
-            "driver": "file",
+            "driver": driver,
             "filename": host_path,
+            "read-only": read_only,
         },
     })
 }
@@ -494,7 +539,7 @@ fn block_device_add_arguments(key: &str) -> Value {
     json!({
         "driver": "virtio-blk-pci",
         "id": format!("dev-{key}"),
-        "drive": format!("blk-{key}"),
+        "drive": qemu_block_node_name(key),
     })
 }
 
@@ -722,12 +767,13 @@ mod tests {
             })
         );
         assert_eq!(
-            nic_device_add_arguments("02-00-00-00-00-01", "02:00:00:00:00:01"),
+            nic_device_add_arguments("02-00-00-00-00-01", "02:00:00:00:00:01", Some(1450)),
             json!({
                 "driver": "virtio-net-pci",
                 "id": "nic-02-00-00-00-00-01",
                 "netdev": "net-02-00-00-00-00-01",
                 "mac": "02:00:00:00:00:01",
+                "host_mtu": 1450,
             })
         );
     }
@@ -735,13 +781,21 @@ mod tests {
     #[test]
     fn block_add_commands_format() {
         assert_eq!(
-            blockdev_add_arguments("var-lib-disk1-img", "/var/lib/disk1.img"),
+            blockdev_add_arguments(
+                "var-lib-disk1-img",
+                "/var/lib/disk1.img",
+                true,
+                "file",
+                "raw"
+            ),
             json!({
                 "driver": "raw",
                 "node-name": "blk-var-lib-disk1-img",
+                "read-only": true,
                 "file": {
                     "driver": "file",
                     "filename": "/var/lib/disk1.img",
+                    "read-only": true,
                 },
             })
         );
@@ -753,6 +807,16 @@ mod tests {
                 "drive": "blk-var-lib-disk1-img",
             })
         );
+        let long_key = super::sanitize_identifier("/var/lib/tugboat/csi/long-volume-path.block");
+        let blockdev = blockdev_add_arguments(
+            &long_key,
+            "/var/lib/tugboat/csi/long-volume-path.block",
+            false,
+            "file",
+            "raw",
+        );
+        let node_name = blockdev.get("node-name").and_then(Value::as_str).unwrap();
+        assert!(node_name.len() <= 31, "node-name too long: {node_name}");
     }
 
     #[tokio::test]
@@ -913,7 +977,11 @@ mod tests {
 
     #[tokio::test]
     async fn volume_add_executes_block_setup_once() {
-        let volume = VmVolumeConfig::block("/var/lib/disk1.img", "raw", false);
+        let temp_disk =
+            std::env::temp_dir().join(format!("tugboat-hotplug-test-{}.img", std::process::id()));
+        std::fs::write(&temp_disk, b"").unwrap();
+        let disk_path = temp_disk.to_string_lossy().into_owned();
+        let volume = VmVolumeConfig::block(disk_path.clone(), "raw", false);
         let key = super::volume_key(&volume.host_path);
         let volume_for_server = volume.clone();
         let (socket_path, server) =
@@ -923,7 +991,13 @@ mod tests {
                 let request = expect_command(&mut reader, "blockdev-add").await;
                 assert_eq!(
                     request.get("arguments"),
-                    Some(&blockdev_add_arguments(&key, &volume_for_server.host_path))
+                    Some(&blockdev_add_arguments(
+                        &key,
+                        &volume_for_server.host_path,
+                        volume_for_server.read_only,
+                        "file",
+                        "raw",
+                    ))
                 );
                 write_json(&mut writer, json!({ "return": {} })).await;
 
@@ -972,7 +1046,7 @@ mod tests {
                 let request = expect_command(&mut reader, "blockdev-del").await;
                 assert_eq!(
                     request.get("arguments"),
-                    Some(&json!({ "node-name": format!("blk-{key}") }))
+                    Some(&json!({ "node-name": super::qemu_block_node_name(&key) }))
                 );
                 write_json(&mut writer, json!({ "return": {} })).await;
 

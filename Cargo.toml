@@ -36,6 +36,7 @@ members = [
     "tugboat-csi-operator",
     # misc
     "tugboat-cli",
+    "tugboat-k8s-compat-proxy",
     # tests
     "tests/integration",
 ]
@@ -83,13 +84,16 @@ futures = "0.3.32"
 async-stream = "0.3.6"
 tokio-util = "0.7.18"
 
+# date and time
+jiff = "1"
+
 # tls and cryptography
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1.15.1"
 ring = "0.17.14"
 x509-parser = "0.18.0"
-ed25519-dalek = { version = "2.2.0", features = ["pem"] }
-pkcs8 = { version = "0.10.2", features = ["pem"] }
+ed25519-dalek = { version = "3.0.0", features = ["pem"] }
+pkcs8 = { version = "0.11.0", features = ["pem"] }
 rcgen = "0.14.5"
 
 # rand
@@ -101,7 +105,15 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.22"
 
 # HTTP server
-actix-web = "4.13.0"
+actix-web = { version = "4.13.0", default-features = false, features = [
+    "macros",
+    "compress-brotli",
+    "compress-gzip",
+    "http2",
+    "unicode",
+    "compat",
+    "ws",
+] }
 actix-web-lab = "0.26.0"
 utoipa = "5.5.0"
 utoipa-actix-web = "0.1.2"
@@ -114,7 +126,7 @@ reqwest = "0.13.4"
 etcd-client = { version = "0.20.0", features = ["tls"] }
 
 # OCI
-oci-distribution = { version = "0.11.0", default-features = false, features = ["rustls-tls-native-roots"] }
+oci-client = { version = "0.18.0", default-features = false, features = ["rustls-tls"] }
 sha2 = "0.11.0"
 flate2 = "1.1.9"
 

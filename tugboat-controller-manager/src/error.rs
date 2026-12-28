@@ -91,6 +91,8 @@ pub(crate) enum ControllerError {
         "Failed to clean up provisioned CSI volume '{volume_id}' after a provisioning conflict"
     )]
     ProvisioningCleanupFailed { volume_id: String },
+    #[error("PersistentVolume '{name}' still has active VolumeAttachments")]
+    VolumeStillAttached { name: String },
     #[error("finalizer error: {0}")]
     Finalizer(String),
 }

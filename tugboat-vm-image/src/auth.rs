@@ -14,7 +14,7 @@
 
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use oci_distribution::secrets::RegistryAuth;
+use oci_client::secrets::RegistryAuth;
 use std::collections::HashMap;
 use std::env::home_dir;
 use std::fs::File;

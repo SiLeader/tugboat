@@ -462,10 +462,12 @@ impl ShipReconciler {
 pub(super) fn network_ref_key(
     reference: &tugboat_resources::manifests::core::v1::ShipNetworkClassReference,
 ) -> String {
-    format!(
-        "{}|{}|{}",
-        reference.api_group, reference.kind, reference.name
-    )
+    let group = if reference.api_group.is_empty() {
+        "core"
+    } else {
+        reference.api_group.as_str()
+    };
+    format!("{group}|{}|{}", reference.kind, reference.name)
 }
 
 pub(super) fn network_class_info_key(info: &crate::cni::NetworkClassInfo) -> String {
@@ -534,6 +536,7 @@ pub(super) fn current_nic_ids(
     ship_id: &str,
     old_spec: &ShipSpec,
     old_network_classes: &[crate::cni::NetworkClassInfo],
+    persisted_states: &[tugboat_cni_operator::AttachedCniState],
 ) -> Vec<String> {
     let status_ids = ship
         .status
@@ -548,6 +551,13 @@ pub(super) fn current_nic_ids(
     old_network_classes
         .iter()
         .map(|info| {
+            let key = crate::cni::network_class_key(info);
+            if let Some(state) = persisted_states
+                .iter()
+                .find(|s| s.network_key == key && !s.mac_address.trim().is_empty())
+            {
+                return format!("nic-{}", sanitize_identifier(&state.mac_address));
+            }
             let ident = match &info.namespace {
                 Some(ns) => format!("NetworkClass/{ns}/{}/{ship_id}", info.name),
                 None => format!("ClusterNetworkClass/{}/{ship_id}", info.name),
@@ -649,7 +659,7 @@ mod tests {
             ..Default::default()
         };
 
-        let ids = current_nic_ids(&ship, "ship-123", &old_spec, &[]);
+        let ids = current_nic_ids(&ship, "ship-123", &old_spec, &[], &[]);
         assert_eq!(ids, vec!["nic-preexisting".to_string()]);
     }
 
@@ -663,7 +673,7 @@ mod tests {
             spec: NetworkClassSpec::default(),
         }];
 
-        let ids = current_nic_ids(&ship, "ship-123", &old_spec, &old_network_classes);
+        let ids = current_nic_ids(&ship, "ship-123", &old_spec, &old_network_classes, &[]);
         assert_eq!(ids.len(), 1);
 
         let ident = "NetworkClass/default/frontend/ship-123";

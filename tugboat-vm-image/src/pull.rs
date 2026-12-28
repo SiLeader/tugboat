@@ -17,8 +17,8 @@ use crate::compress::decompress_gzip_to_writer;
 use crate::{
     Error, Format, MAX_DISK_IMAGE_UNCOMPRESSED_BYTES, METADATA_MEDIA_TYPE, VmImageRegistry,
 };
-use oci_distribution::Reference;
-use oci_distribution::client::ImageLayer;
+use oci_client::Reference;
+use oci_client::client::ImageLayer;
 use serde::Serialize;
 use std::fs::File;
 use std::io::Write;
@@ -80,7 +80,7 @@ impl VmImageRegistry {
             .to_string();
         let mut file = File::create(&filename)?;
         if let Err(err) = decompress_gzip_to_writer(
-            layer.data.as_slice(),
+            layer.data.as_ref(),
             &mut file,
             MAX_DISK_IMAGE_UNCOMPRESSED_BYTES,
         ) {
@@ -126,12 +126,12 @@ mod tests {
     use super::select_disk_layer;
     use crate::compress::compress_gzip;
     use crate::{Error, Format, METADATA_MEDIA_TYPE, VmImageRegistry};
-    use oci_distribution::client::ImageLayer;
+    use oci_client::client::ImageLayer;
 
     fn layer(media_type: &str, data: &[u8]) -> ImageLayer {
         ImageLayer {
             media_type: media_type.to_string(),
-            data: data.to_vec(),
+            data: data.to_vec().into(),
             annotations: None,
         }
     }
@@ -148,7 +148,7 @@ mod tests {
         .expect("raw layer");
 
         assert_eq!(format, Format::Raw);
-        assert_eq!(layer.data, b"raw");
+        assert_eq!(layer.data.as_ref(), b"raw");
     }
 
     #[test]

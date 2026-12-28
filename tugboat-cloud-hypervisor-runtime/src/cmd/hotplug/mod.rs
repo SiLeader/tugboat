@@ -78,6 +78,8 @@ struct VmInfoNetConfig {
     tap: Option<String>,
     mac: Option<String>,
     id: Option<String>,
+    #[serde(default)]
+    mtu: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +95,7 @@ struct HotplugNetConfig {
     tap: String,
     mac: String,
     id: String,
+    mtu: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,16 +242,15 @@ async fn resize_vm(
 
 async fn apply_nic_add(client: &mut ChApiClient, config: &HotplugNetConfig) -> crate::Result<()> {
     info!("Hotplugging NIC {}", config.id);
-    client
-        .put(
-            "/api/v1/vm.add-net",
-            Some(&json!({
-                "tap": config.tap,
-                "mac": config.mac,
-                "id": config.id,
-            })),
-        )
-        .await?;
+    let mut body = json!({
+        "tap": config.tap,
+        "mac": config.mac,
+        "id": config.id,
+    });
+    if let (Some(mtu), Some(map)) = (config.mtu, body.as_object_mut()) {
+        map.insert("mtu".to_string(), json!(mtu));
+    }
+    client.put("/api/v1/vm.add-net", Some(&body)).await?;
     Ok(())
 }
 
@@ -373,6 +375,7 @@ fn find_nic_config_for_rollback(
         tap,
         mac,
         id: format!("net-{key}"),
+        mtu: net.mtu,
     })
 }
 
@@ -443,6 +446,7 @@ impl HotplugNetConfig {
             tap: network.iface_name.clone(),
             mac: network.mac_address.clone(),
             id: format!("net-{key}"),
+            mtu: network.mtu,
         }
     }
 }
@@ -531,7 +535,10 @@ mod tests {
             &VmHotplugRequest {
                 id: test_vm.id.clone(),
                 cpu: None,
-                memory: Some(VmMemoryHotplugConfig { size: 4096 }),
+                memory: Some(VmMemoryHotplugConfig {
+                    size: 4096,
+                    shared: false,
+                }),
                 nics_added: vec![],
                 nics_removed: vec![],
                 volumes_added: vec![],
@@ -558,6 +565,7 @@ mod tests {
         let nic = VmNetworkConfig {
             iface_name: "tap0".into(),
             mac_address: "02:00:00:00:00:01".into(),
+            mtu: None,
         };
         let expected_id = format!("net-{}", sanitize_identifier(&nic.mac_address));
         let server = spawn_mock_server(
@@ -739,6 +747,7 @@ mod tests {
         let failing_nic = VmNetworkConfig {
             iface_name: "tap3".into(),
             mac_address: "02:00:00:00:00:03".into(),
+            mtu: None,
         };
         let server = spawn_mock_server(
             test_vm.socket_path(),
@@ -794,6 +803,7 @@ mod tests {
         let failing_nic = VmNetworkConfig {
             iface_name: "tap11".into(),
             mac_address: "02:00:00:00:00:11".into(),
+            mtu: None,
         };
         let expected_restore_id = format!("net-{}", sanitize_identifier(existing_mac));
         let server = spawn_mock_server(
@@ -914,6 +924,8 @@ mod tests {
                     format: "raw".into(),
                     read_only: false,
                     mount_tag: "shared".into(),
+                    fs_backend: tugboat_vm_runtime_interface::run::VmFsBackend::Virtiofs,
+                    fs_cache_mode: None,
                 }],
                 volumes_removed: vec![],
             },

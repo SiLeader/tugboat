@@ -231,6 +231,33 @@ impl VolumeSnapshotReconciler {
             namespace: namespace.clone(),
             uid: uid.clone().unwrap_or_default(),
         };
+        let snapshotter_secret_ref = class_spec.snapshotter_secret_ref.clone().or_else(|| {
+            crate::provisioning::resolve_k8s_secret_ref(
+                &class_spec.parameters,
+                "snapshotter",
+                &namespace,
+                &pvc_name,
+                &pv_name,
+            )
+        });
+        let list_secret_ref = class_spec.list_secret_ref.clone().or_else(|| {
+            crate::provisioning::resolve_k8s_secret_ref(
+                &class_spec.parameters,
+                "list-snapshots",
+                &namespace,
+                &pvc_name,
+                &pv_name,
+            )
+        });
+        let deletion_secret_ref = class_spec.deletion_secret_ref.clone().or_else(|| {
+            crate::provisioning::resolve_k8s_secret_ref(
+                &class_spec.parameters,
+                "deletion",
+                &namespace,
+                &pvc_name,
+                &pv_name,
+            )
+        });
         let content = build_snapshot_content(
             &content_name,
             snapshot_ref,
@@ -238,6 +265,9 @@ impl VolumeSnapshotReconciler {
             class_spec.deletion_policy.clone(),
             driver,
             volume_handle,
+            snapshotter_secret_ref,
+            list_secret_ref,
+            deletion_secret_ref,
         );
         let content_api: Api<VolumeSnapshotContent> = Api::all(self.client.clone());
         match content_api.create(content).await {
@@ -428,12 +458,32 @@ impl VolumeSnapshotReconciler {
         } else {
             (HashMap::new(), None)
         };
+        let snap_ns = spec
+            .volume_snapshot_ref
+            .as_ref()
+            .map(|r| r.namespace.as_str())
+            .unwrap_or("");
+        let secret_ref = spec
+            .snapshotter_secret_ref
+            .clone()
+            .or(secret_ref)
+            .or_else(|| {
+                crate::provisioning::resolve_k8s_secret_ref(
+                    &parameters,
+                    "snapshotter",
+                    snap_ns,
+                    "",
+                    "",
+                )
+            });
         let secrets = load_secret_reference(&self.client, secret_ref.as_ref()).await?;
+        let parameters = crate::provisioning::strip_k8s_csi_parameters(&parameters);
+        let endpoint = provisioner_config.effective_endpoint()?;
 
         match self
             .csi_operator
-            .create_snapshot(
-                &provisioner_config.socket_path,
+            .create_snapshot_endpoint(
+                &endpoint,
                 volume_handle,
                 content_name.clone(),
                 parameters,
@@ -518,7 +568,18 @@ impl VolumeSnapshotReconciler {
             );
             return Ok(Action::await_change());
         };
-        let secrets = if let Some(class_name) = spec
+        let snap_ns = spec
+            .volume_snapshot_ref
+            .as_ref()
+            .map(|r| r.namespace.as_str())
+            .unwrap_or("");
+        let persisted_del_ref = spec
+            .deletion_secret_ref
+            .as_ref()
+            .or(spec.snapshotter_secret_ref.as_ref());
+        let del_ref = if let Some(secret_ref) = persisted_del_ref {
+            Some(secret_ref.clone())
+        } else if let Some(class_name) = spec
             .volume_snapshot_class_name
             .as_deref()
             .filter(|value| !value.is_empty())
@@ -531,22 +592,51 @@ impl VolumeSnapshotReconciler {
                             name: class_name.to_string(),
                         }
                     })?;
-                    load_secret_reference(&self.client, class_spec.snapshotter_secret_ref.as_ref())
-                        .await?
+                    class_spec
+                        .deletion_secret_ref
+                        .clone()
+                        .or_else(|| class_spec.snapshotter_secret_ref.clone())
+                        .or_else(|| {
+                            crate::provisioning::resolve_k8s_secret_ref(
+                                &class_spec.parameters,
+                                "deletion",
+                                snap_ns,
+                                "",
+                                "",
+                            )
+                        })
+                        .or_else(|| {
+                            crate::provisioning::resolve_k8s_secret_ref(
+                                &class_spec.parameters,
+                                "snapshotter",
+                                snap_ns,
+                                "",
+                                "",
+                            )
+                        })
                 }
-                None => HashMap::new(),
+                None => None,
             }
         } else {
-            HashMap::new()
+            None
+        };
+        let secrets = match load_secret_reference(&self.client, del_ref.as_ref()).await {
+            Ok(secrets) => secrets,
+            Err(ControllerError::Client(tugboat_client::Error::Api(status)))
+                if status.code == 404 =>
+            {
+                tracing::warn!(
+                    "CSI snapshot cleanup secret for VolumeSnapshotContent '{}' was not found (404); retrying cleanup with empty secrets",
+                    content_name
+                );
+                HashMap::new()
+            }
+            Err(err) => return Err(err),
         };
 
-        self.delete_snapshot_with_retry(
-            &content_name,
-            &provisioner_config.socket_path,
-            snapshot_handle,
-            secrets,
-        )
-        .await?;
+        let endpoint = provisioner_config.effective_endpoint()?;
+        self.delete_snapshot_with_retry(&content_name, &endpoint, snapshot_handle, secrets)
+            .await?;
         Ok(Action::await_change())
     }
 
@@ -565,15 +655,27 @@ impl VolumeSnapshotReconciler {
             self.propagate_bound_content(&content).await?;
             return Ok(self.requeue_action());
         };
+        let endpoint = provisioner_config.effective_endpoint()?;
         let capabilities = self
             .csi_operator
-            .controller_capabilities(&provisioner_config.socket_path)
+            .controller_capabilities_endpoint(&endpoint)
             .await?;
         if !capabilities.contains(&tugboat_csi_operator::ControllerCapability::ListSnapshots) {
             self.propagate_bound_content(&content).await?;
             return Ok(self.requeue_action());
         }
-        let secrets = if let Some(class_name) = spec
+        let snap_ns = spec
+            .volume_snapshot_ref
+            .as_ref()
+            .map(|r| r.namespace.as_str())
+            .unwrap_or("");
+        let persisted_list_ref = spec
+            .list_secret_ref
+            .as_ref()
+            .or(spec.snapshotter_secret_ref.as_ref());
+        let secrets = if let Some(secret_ref) = persisted_list_ref {
+            load_secret_reference(&self.client, Some(secret_ref)).await?
+        } else if let Some(class_name) = spec
             .volume_snapshot_class_name
             .as_deref()
             .filter(|value| !value.is_empty())
@@ -586,8 +688,29 @@ impl VolumeSnapshotReconciler {
                             name: class_name.to_string(),
                         }
                     })?;
-                    load_secret_reference(&self.client, class_spec.snapshotter_secret_ref.as_ref())
-                        .await?
+                    let list_ref = class_spec
+                        .list_secret_ref
+                        .clone()
+                        .or_else(|| class_spec.snapshotter_secret_ref.clone())
+                        .or_else(|| {
+                            crate::provisioning::resolve_k8s_secret_ref(
+                                &class_spec.parameters,
+                                "list-snapshots",
+                                snap_ns,
+                                "",
+                                "",
+                            )
+                        })
+                        .or_else(|| {
+                            crate::provisioning::resolve_k8s_secret_ref(
+                                &class_spec.parameters,
+                                "snapshotter",
+                                snap_ns,
+                                "",
+                                "",
+                            )
+                        });
+                    load_secret_reference(&self.client, list_ref.as_ref()).await?
                 }
                 None => HashMap::new(),
             }
@@ -597,8 +720,8 @@ impl VolumeSnapshotReconciler {
 
         match self
             .csi_operator
-            .list_snapshots(
-                &provisioner_config.socket_path,
+            .list_snapshots_endpoint(
+                &endpoint,
                 Some(snapshot_handle.to_string()),
                 None,
                 None,
@@ -669,7 +792,7 @@ impl VolumeSnapshotReconciler {
     async fn delete_snapshot_with_retry(
         &self,
         content_name: &str,
-        socket_path: &str,
+        endpoint: &tugboat_csi_operator::CsiEndpoint,
         snapshot_handle: String,
         secrets: HashMap<String, String>,
     ) -> Result<(), ControllerError> {
@@ -679,7 +802,7 @@ impl VolumeSnapshotReconciler {
         for attempt in 1..=MAX_RETRIES {
             match self
                 .csi_operator
-                .delete_snapshot(socket_path, snapshot_handle.clone(), secrets.clone())
+                .delete_snapshot_endpoint(endpoint, snapshot_handle.clone(), secrets.clone())
                 .await
             {
                 Ok(()) | Err(tugboat_csi_operator::Error::SnapshotNotFound) => return Ok(()),
@@ -866,6 +989,7 @@ fn snapshot_identity(
     Ok((namespace, name, uid))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot_content(
     content_name: &str,
     snapshot_ref: VolumeSnapshotRef,
@@ -873,6 +997,9 @@ fn build_snapshot_content(
     deletion_policy: String,
     driver: String,
     source_volume_handle: String,
+    snapshotter_secret_ref: Option<tugboat_resources::manifests::core::v1::SecretReference>,
+    list_secret_ref: Option<tugboat_resources::manifests::core::v1::SecretReference>,
+    deletion_secret_ref: Option<tugboat_resources::manifests::core::v1::SecretReference>,
 ) -> VolumeSnapshotContent {
     VolumeSnapshotContent {
         type_meta: Some(VolumeSnapshotContent::type_meta()),
@@ -897,6 +1024,9 @@ fn build_snapshot_content(
             }),
             volume_snapshot_class_name: Some(class_name.to_string()),
             source_volume_handle: Some(source_volume_handle),
+            snapshotter_secret_ref,
+            list_secret_ref,
+            deletion_secret_ref,
         }),
         status: None,
     }

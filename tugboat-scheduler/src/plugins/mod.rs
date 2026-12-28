@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod csi_driver_fit;
 mod image_locality;
 mod least_allocated;
 mod network_fit;
 mod node_affinity;
 mod node_affinity_score;
+mod node_volume_limits;
 mod resource_fit;
 mod runtime_class_fit;
 mod selectors;
@@ -40,6 +42,8 @@ pub fn create_filter_plugin(name: &str) -> Option<Box<dyn FilterPlugin>> {
         "StorageFit" => Some(Box::new(storage_fit::StorageFitFilter)),
         "StorageBindingReady" => Some(Box::new(storage_binding_ready::StorageBindingReadyFilter)),
         "VolumeTopology" => Some(Box::new(volume_topology::VolumeTopologyFilter)),
+        "CsiDriverFit" => Some(Box::new(csi_driver_fit::CsiDriverFitFilter)),
+        "NodeVolumeLimits" => Some(Box::new(node_volume_limits::NodeVolumeLimitsFilter)),
         "NodeAffinity" => Some(Box::new(node_affinity::NodeAffinityFilter)),
         "ShipAffinity" => Some(Box::new(ship_affinity::ShipAffinityFilter)),
         "TopologySpread" => Some(Box::new(topology_spread::TopologySpreadFilter)),

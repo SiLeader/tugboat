@@ -48,6 +48,8 @@ impl RuntimeOperator {
             Err(e) => return Err(e.into()),
         }
         self.wait_for_stopped(&id).await?;
+        tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(&id);
+        tugboat_runtime_common::pre::cleanup_orphan_runtime_process(&id);
 
         let mut children = self.children.write().await;
         let published_volumes = children

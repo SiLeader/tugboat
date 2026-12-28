@@ -44,6 +44,7 @@ with urllib.request.urlopen(sys.argv[1], timeout=2) as response:
     payload = json.load(response)
 
 spec = payload.get("spec", {})
-if spec.get("cniPlugin") != "flannel":
-    raise SystemExit("cluster-network cniPlugin is not flannel")
+cni_config = spec.get("cniConfig", "")
+if '"type":"flannel"' not in cni_config and '"type": "flannel"' not in cni_config:
+    raise SystemExit("cluster-network cniConfig does not configure flannel")
 PY

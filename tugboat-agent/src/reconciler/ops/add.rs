@@ -140,6 +140,7 @@ impl ShipReconciler {
                     published_volumes,
                 )
                 .await;
+            self.cni.restore_dhcp_for_existing_ship(ship_id);
             info!("Recovered existing VM runtime state for ship '{}'", ship_id);
             return Ok(());
         }
@@ -250,7 +251,30 @@ impl ShipReconciler {
                 let volumes = vm_volumes;
                 let published_volumes = published_volumes.clone();
                 let ship_for_migration_ready = ship_for_migration_ready.clone();
+                let netns_dir = self.cni.netns_dir().to_string_lossy().to_string();
+                let exec_user = tugboat_vm_runtime_interface::run::VmExecUser::default();
                 async move {
+                    debug!("Setting up CNI network namespace, plugins, TAP binding, and DHCP/RA");
+                    let (vm_networks, ship_ips) = self
+                        .cni
+                        .add(ship_id, name, &namespace, networks, &exec_user)
+                        .await?;
+                    if !ship_ips.is_empty() {
+                        let api: Api<Ship> = Api::namespaced(self.client.clone(), &namespace);
+                        if let Err(err) = api
+                            .patch_status(
+                                name,
+                                serde_json::json!({
+                                    "status": {
+                                        "ips": ship_ips,
+                                    }
+                                }),
+                            )
+                            .await
+                        {
+                            warn!("Failed to patch Ship.status.ips for '{ship_id}': {err}");
+                        }
+                    }
                     debug!("Setup virtual machine");
                     if let Err(err) = self
                         .runtime_operator
@@ -263,17 +287,14 @@ impl ShipReconciler {
                             incoming_port,
                             restore_handle,
                             restore_source_id,
-                            networks: networks.iter().map(|n| n.vm.clone()).collect(),
+                            networks: vm_networks,
                             volumes,
+                            netns_dir: Some(netns_dir),
                             fingerprints: runtime_fingerprints.clone(),
                             published_volumes,
                         })
                         .await
                     {
-                        return Err(err.into());
-                    }
-                    debug!("Creating network resources");
-                    if let Err(err) = self.cni.add(ship_id, networks).await {
                         return Err(err.into());
                     }
                     debug!("Starting runtime operator");

@@ -43,7 +43,7 @@ async-trait.workspace = true
 tonic.workspace = true
 
 thiserror.workspace = true
-nix = { workspace = true, features = ["sched", "mount"] }
+nix = { workspace = true, features = ["sched", "mount", "ioctl", "socket", "net", "signal", "user", "fs"] }
 
 sha2.workspace = true
 base64.workspace = true

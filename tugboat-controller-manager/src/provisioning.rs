@@ -25,7 +25,9 @@ const DEFAULT_VOLUME_MODE: &str = "Block";
 const READ_ONLY_MANY: &str = "ReadOnlyMany";
 const READ_WRITE_ONCE: &str = "ReadWriteOnce";
 const READ_WRITE_MANY: &str = "ReadWriteMany";
+const READ_WRITE_ONCE_POD: &str = "ReadWriteOncePod";
 const RECLAIM_POLICY_DELETE: &str = "Delete";
+pub(crate) const K8S_CSI_PARAM_PREFIX: &str = "csi.storage.k8s.io/";
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct StorageClassCsiConfig {
@@ -33,11 +35,65 @@ pub(crate) struct StorageClassCsiConfig {
     pub mount_options: Vec<String>,
     pub allow_volume_expansion: bool,
     pub controller_create_secret_ref: Option<SecretReference>,
+    pub controller_delete_secret_ref: Option<SecretReference>,
     pub controller_expand_secret_ref: Option<SecretReference>,
     pub controller_publish_secret_ref: Option<SecretReference>,
     pub node_expand_secret_ref: Option<SecretReference>,
     pub node_publish_secret_ref: Option<SecretReference>,
     pub node_stage_secret_ref: Option<SecretReference>,
+}
+
+/// Expand Kubernetes CSI secret templates (`${pvc.name}`, `${pvc.namespace}`, `${pv.name}`).
+pub(crate) fn expand_csi_template(
+    value: &str,
+    pvc_namespace: &str,
+    pvc_name: &str,
+    pv_name: &str,
+) -> String {
+    value
+        .replace("${pvc.namespace}", pvc_namespace)
+        .replace("${pvc.name}", pvc_name)
+        .replace("${pv.name}", pv_name)
+}
+
+/// Resolve a `csi.storage.k8s.io/{prefix}-secret-{name,namespace}` pair from parameters.
+pub(crate) fn resolve_k8s_secret_ref(
+    params: &HashMap<String, String>,
+    prefix: &str,
+    pvc_namespace: &str,
+    pvc_name: &str,
+    pv_name: &str,
+) -> Option<SecretReference> {
+    let name_key = format!("{K8S_CSI_PARAM_PREFIX}{prefix}-secret-name");
+    let ns_key = format!("{K8S_CSI_PARAM_PREFIX}{prefix}-secret-namespace");
+    let raw_name = params.get(&name_key).map(String::as_str)?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let name = expand_csi_template(raw_name, pvc_namespace, pvc_name, pv_name);
+    if name.contains("${") || name.is_empty() {
+        return None;
+    }
+    let raw_ns = params.get(&ns_key).map(|s| s.trim())?;
+    if raw_ns.is_empty() {
+        return None;
+    }
+    let namespace = expand_csi_template(raw_ns, pvc_namespace, pvc_name, pv_name);
+    if namespace.is_empty() || namespace.contains("${") {
+        return None;
+    }
+    Some(SecretReference { name, namespace })
+}
+
+/// Strip `csi.storage.k8s.io/*` meta-parameters before forwarding parameters to CSI plugins.
+pub(crate) fn strip_k8s_csi_parameters(
+    params: &HashMap<String, String>,
+) -> HashMap<String, String> {
+    params
+        .iter()
+        .filter(|(k, _)| !k.starts_with(K8S_CSI_PARAM_PREFIX))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
 }
 
 pub(crate) fn pvc_identity(
@@ -79,20 +135,79 @@ pub(crate) fn storage_class_provisioner(
     Ok((spec.provisioner.clone(), spec.parameters.clone()))
 }
 
+#[cfg(test)]
 pub(crate) fn storage_class_csi_config(
     storage_class: &StorageClass,
 ) -> Result<StorageClassCsiConfig, ControllerError> {
+    storage_class_csi_config_for_context(storage_class, "", "", "")
+}
+
+pub(crate) fn storage_class_csi_config_for_context(
+    storage_class: &StorageClass,
+    pvc_namespace: &str,
+    pvc_name: &str,
+    pv_name: &str,
+) -> Result<StorageClassCsiConfig, ControllerError> {
     let spec = storage_class_spec(storage_class)?;
+    let resolve_param_secret = |prefix: &str| {
+        if pvc_namespace.is_empty() && pvc_name.is_empty() && pv_name.is_empty() {
+            let name_key = format!("{K8S_CSI_PARAM_PREFIX}{prefix}-secret-name");
+            let ns_key = format!("{K8S_CSI_PARAM_PREFIX}{prefix}-secret-namespace");
+            if spec
+                .parameters
+                .get(&name_key)
+                .is_some_and(|v| v.contains("${"))
+                || spec
+                    .parameters
+                    .get(&ns_key)
+                    .is_some_and(|v| v.contains("${"))
+            {
+                return None;
+            }
+        }
+        resolve_k8s_secret_ref(&spec.parameters, prefix, pvc_namespace, pvc_name, pv_name)
+    };
     Ok(StorageClassCsiConfig {
-        fs_type: spec.fs_type.clone().filter(|value| !value.is_empty()),
+        fs_type: spec
+            .fs_type
+            .clone()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                spec.parameters
+                    .get("csi.storage.k8s.io/fstype")
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+            }),
         mount_options: normalize_mount_options(&spec.mount_options),
         allow_volume_expansion: spec.allow_volume_expansion.unwrap_or(false),
-        controller_create_secret_ref: spec.controller_create_secret_ref.clone(),
-        controller_expand_secret_ref: spec.controller_expand_secret_ref.clone(),
-        controller_publish_secret_ref: spec.controller_publish_secret_ref.clone(),
-        node_expand_secret_ref: spec.node_expand_secret_ref.clone(),
-        node_publish_secret_ref: spec.node_publish_secret_ref.clone(),
-        node_stage_secret_ref: spec.node_stage_secret_ref.clone(),
+        controller_create_secret_ref: spec
+            .controller_create_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("provisioner")),
+        controller_delete_secret_ref: spec
+            .controller_delete_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("provisioner")),
+        controller_expand_secret_ref: spec
+            .controller_expand_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("controller-expand")),
+        controller_publish_secret_ref: spec
+            .controller_publish_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("controller-publish")),
+        node_expand_secret_ref: spec
+            .node_expand_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("node-expand")),
+        node_publish_secret_ref: spec
+            .node_publish_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("node-publish")),
+        node_stage_secret_ref: spec
+            .node_stage_secret_ref
+            .clone()
+            .or_else(|| resolve_param_secret("node-stage")),
     })
 }
 
@@ -125,6 +240,7 @@ pub(crate) fn claim_access_modes(
             READ_ONLY_MANY => CsiAccessMode::ReadOnlyMany,
             READ_WRITE_ONCE => CsiAccessMode::ReadWriteOnce,
             READ_WRITE_MANY => CsiAccessMode::ReadWriteMany,
+            READ_WRITE_ONCE_POD => CsiAccessMode::ReadWriteOncePod,
             _ => {
                 return Err(ControllerError::UnsupportedAccessMode {
                     namespace: namespace.to_string(),
@@ -328,6 +444,7 @@ pub(crate) fn build_persistent_volume(
             csi: Some(CsiPersistentVolumeSource {
                 driver: provisioner,
                 controller_create_secret_ref: csi_config.controller_create_secret_ref,
+                controller_delete_secret_ref: csi_config.controller_delete_secret_ref,
                 controller_expand_secret_ref: csi_config.controller_expand_secret_ref,
                 controller_publish_secret_ref: csi_config.controller_publish_secret_ref,
                 node_expand_secret_ref: csi_config.node_expand_secret_ref,
@@ -394,12 +511,18 @@ pub(crate) async fn load_secret_reference(
     };
     let api: Api<Secret> = Api::namespaced(client.clone(), &reference.namespace);
     let Some(secret) = api.get(&reference.name).await? else {
-        tracing::warn!(
-            "Secret '{}/{}' referenced by CSI configuration is not available yet",
-            reference.namespace,
-            reference.name
-        );
-        return Ok(Default::default());
+        return Err(ControllerError::Client(tugboat_client::Error::Api(
+            tugboat_client::ApiStatus {
+                status: "Failure".to_string(),
+                message: format!(
+                    "Secret '{}/{}' referenced by CSI configuration was not found",
+                    reference.namespace, reference.name
+                ),
+                reason: "NotFound".to_string(),
+                code: 404,
+                details: None,
+            },
+        )));
     };
 
     let mut data = HashMap::new();
@@ -663,6 +786,25 @@ mod tests {
                 .map(|r| (&r.namespace, &r.name)),
             Some((&"kube-system".to_string(), &"provisioner".to_string()))
         );
+    }
+
+    #[test]
+    fn expands_csi_secret_templates_and_strips_k8s_meta_parameters() {
+        assert_eq!(
+            super::expand_csi_template(
+                "${pvc.namespace}-${pvc.name}-${pv.name}",
+                "ns-a",
+                "claim-1",
+                "pv-1"
+            ),
+            "ns-a-claim-1-pv-1"
+        );
+        let stripped = super::strip_k8s_csi_parameters(&HashMap::from([
+            ("csi.storage.k8s.io/fstype".to_string(), "ext4".to_string()),
+            ("type".to_string(), "gp3".to_string()),
+        ]));
+        assert_eq!(stripped.len(), 1);
+        assert_eq!(stripped.get("type").map(String::as_str), Some("gp3"));
     }
 
     #[test]

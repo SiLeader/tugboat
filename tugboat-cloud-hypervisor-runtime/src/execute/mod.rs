@@ -15,7 +15,6 @@
 use crate::CloudHypervisorVmConfig;
 use crate::execute::vm::{CloudHypervisorVmBuilder, Spawner};
 use tracing::debug;
-use tugboat_runtime_common::pre::change_running_user_and_group;
 use tugboat_vm_runtime_interface::run::VmRunRequest;
 
 pub mod vm;
@@ -24,8 +23,6 @@ pub(crate) async fn run(
     vm: CloudHypervisorVmConfig,
     config: VmRunRequest,
 ) -> Result<(), crate::Error> {
-    change_running_user_and_group(&config.user)?;
-
     debug!("Starting VM with VM config = {vm:?}, request = {config:?}");
     let spawner = CloudHypervisorVmBuilder::new(vm);
     spawner.spawn(config).await?;

@@ -35,7 +35,24 @@ async fn stop_request(config: &CloudHypervisorVmConfig, req: &VmStopRequest) -> 
     validate_safe_id(&req.id, "vm id")?;
 
     let socket_path = config.get_api_socket_path(&req.id);
-    let mut client = ChApiClient::connect(&socket_path).await?;
+    let mut client = match ChApiClient::connect(&socket_path).await {
+        Ok(client) => client,
+        Err(err) => {
+            let is_dead_socket = matches!(
+                &err,
+                crate::Error::Io(io_err)
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                    )
+            );
+            if is_dead_socket {
+                tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(&req.id);
+                tugboat_runtime_common::pre::cleanup_orphan_runtime_process(&req.id);
+            }
+            return Err(err);
+        }
+    };
 
     match req.stop_type {
         VmStopType::Shutdown => {
@@ -45,6 +62,8 @@ async fn stop_request(config: &CloudHypervisorVmConfig, req: &VmStopRequest) -> 
         VmStopType::PowerOff => {
             info!("Sending forced shutdown request to VM {}", req.id);
             client.put("/api/v1/vm.shutdown", None).await?;
+            tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(&req.id);
+            let _ = tugboat_runtime_common::pre::remove_runtime_pid_file(&req.id);
         }
     }
 

@@ -28,8 +28,8 @@ use std::process::Command;
 use tracing::{debug, info};
 use tugboat_runtime_common::validate::validate_safe_id;
 use tugboat_vm_runtime_interface::run::{
-    VmCpuConfig, VmIncomingMigrationConfig, VmMemoryConfig, VmNetworkConfig, VmRunRequest,
-    VmVolumeConfig, VmVolumeKind,
+    VmCpuConfig, VmFsBackend, VmIncomingMigrationConfig, VmMemoryConfig, VmNetworkConfig,
+    VmRunRequest, VmVolumeConfig, VmVolumeKind,
 };
 pub(crate) use volume_copy::{BootDiskState, boot_disk_extension};
 
@@ -69,6 +69,7 @@ impl<'a> QemuVm<'a> {
             validate_qemu_option_value(&net.mac_address, &format!("networks[{idx}].mac_address"))?;
         }
         for (idx, vol) in self.args.volumes.iter().enumerate() {
+            tugboat_runtime_common::virtiofs::validate_volume_host_path(&vol.host_path)?;
             validate_qemu_option_value(&vol.host_path, &format!("volumes[{idx}].host_path"))?;
             validate_qemu_option_value(&vol.format, &format!("volumes[{idx}].format"))?;
             validate_qemu_option_value(&vol.mount_tag, &format!("volumes[{idx}].mount_tag"))?;
@@ -86,26 +87,106 @@ impl RunVm for QemuVm<'_> {
         self.validate_qemu_inputs()?;
         let img = self.create_boot_disk().await?;
         self.prepare_uefi().await?;
+        if self.args.user.user.is_some() || self.args.user.group.is_some() {
+            tugboat_runtime_common::pre::chown_for_exec_user(
+                std::path::Path::new(&img.path),
+                &self.args.user,
+            )?;
+            let boot_meta = std::path::PathBuf::from(format!(
+                "{}/{}.boot.json",
+                self.config.disk_image_location, self.args.id
+            ));
+            if boot_meta.exists() {
+                tugboat_runtime_common::pre::chown_for_exec_user(&boot_meta, &self.args.user)?;
+            }
+            if self.config.uefi.is_some() && self.args.uefi.enabled {
+                let vars_path = std::path::PathBuf::from(format!(
+                    "{}/{}.uefi.vars",
+                    self.config.disk_image_location, self.args.id
+                ));
+                if vars_path.exists() {
+                    tugboat_runtime_common::pre::chown_for_exec_user(&vars_path, &self.args.user)?;
+                }
+            }
+            let qmp_path = self.config.get_uds_path(&self.args.id);
+            match std::fs::remove_file(&qmp_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(crate::Error::Io(e)),
+            }
+            for vol in &self.args.volumes {
+                if vol.kind == VmVolumeKind::Block {
+                    let p = std::path::Path::new(&vol.host_path);
+                    if p.exists() {
+                        tugboat_runtime_common::pre::chown_for_exec_user(p, &self.args.user)?;
+                    }
+                }
+            }
+        }
+
+        let virtiofs_specs = tugboat_runtime_common::virtiofs::plan_virtiofs_sockets(
+            &self.args.id,
+            &self.args.volumes,
+        )?;
+        let has_virtiofs = !virtiofs_specs.is_empty();
+        let socket_owner = if self.args.user.user.is_some() || self.args.user.group.is_some() {
+            Some((self.args.user.user, self.args.user.group))
+        } else {
+            None
+        };
+        if has_virtiofs {
+            let _ = tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::spawn_all(
+                std::path::Path::new(tugboat_runtime_common::virtiofs::DEFAULT_VIRTIOFSD_BIN),
+                &self.args.id,
+                &virtiofs_specs,
+                socket_owner,
+            )?;
+        }
 
         let qmp_uds = self.config.get_uds_url(&self.args.id);
         let qmp_opt = format!("{qmp_uds},server=on,wait=off");
         debug!("QEMU UDS = {qmp_uds}");
         let mut cmd = Command::new(&self.config.executables.qemu);
-        cmd.args(["-machine", "q35"])
-            .args(["-nographic"])
+        if has_virtiofs {
+            let megs = (self.args.memory.size / 1024 / 1024).max(1);
+            cmd.args(["-machine", "q35,memory-backend=mem0"]).args([
+                "-object",
+                &format!("memory-backend-memfd,id=mem0,size={megs}M,share=on"),
+            ]);
+        } else {
+            cmd.args(["-machine", "q35"]);
+        }
+        cmd.args(["-nographic"])
             .args(["-qmp", qmp_opt.as_str()])
             .args_if(self.config.kvm.enabled, &["-enable-kvm"])
             .qemu_args(&self.args.cpu)
             .qemu_args(&self.args.memory)
             .qemu_args(&self.args.networks)
             .qemu_args(&self.args.volumes)
+            .qemu_args(&virtiofs_specs)
             .qemu_args(&img)
             .qemu_args(&self.args.incoming)
             .qemu_args(&self.args.restore_handle)
             .qemu_args_with_arg_if(self.args.uefi.enabled, &self.config.uefi, &self)
             .debug_command();
 
+        if let Err(err) =
+            tugboat_runtime_common::pre::change_running_user_and_group(&self.args.user)
+        {
+            tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                &self.args.id,
+            );
+            return Err(err.into());
+        }
+
         let err = cmd.exec();
+        // If we are still root we can clean up virtiofsd; otherwise log and return error
+        // (PR_SET_PDEATHSIG=SIGTERM will terminate virtiofsd when this process exits).
+        if nix::unistd::Uid::effective().is_root() {
+            tugboat_runtime_common::virtiofs::VirtiofsDaemonManager::cleanup_for_ship(
+                &self.args.id,
+            );
+        }
         Err(crate::Error::Io(err))
     }
 }
@@ -166,7 +247,10 @@ impl QemuArgs<Vec<VmNetworkConfig>> for Command {
             );
             self.arg("-netdev").arg(opts);
 
-            let dev = format!("virtio-net-pci,netdev=net{idx},mac={}", network.mac_address);
+            let mut dev = format!("virtio-net-pci,netdev=net{idx},mac={}", network.mac_address);
+            if let Some(mtu) = network.mtu {
+                dev.push_str(&format!(",host_mtu={mtu}"));
+            }
             self.arg("-device").arg(dev);
         }
         self
@@ -175,33 +259,70 @@ impl QemuArgs<Vec<VmNetworkConfig>> for Command {
 
 impl QemuArgs<Vec<VmVolumeConfig>> for Command {
     fn qemu_args(&mut self, value: &Vec<VmVolumeConfig>) -> &mut Self {
-        let mut disk_index = 1;
         for (idx, vol) in value.iter().enumerate() {
             match vol.kind {
                 VmVolumeKind::Block => {
-                    let ro = if vol.read_only { "on" } else { "off" };
-                    let opts = format!(
-                        "if=virtio,format={},index={},media=disk,readonly={},file={}",
-                        vol.format, disk_index, ro, vol.host_path
+                    use std::os::unix::fs::FileTypeExt;
+                    let file_driver = std::fs::metadata(&vol.host_path)
+                        .map(|m| {
+                            if m.file_type().is_block_device() {
+                                "host_device"
+                            } else {
+                                "file"
+                            }
+                        })
+                        .unwrap_or("file");
+                    let ro = if vol.read_only { "true" } else { "false" };
+                    let key =
+                        tugboat_vm_runtime_interface::hotplug::sanitize_identifier(&vol.host_path);
+                    let node_name =
+                        tugboat_vm_runtime_interface::hotplug::qemu_block_node_name(&key);
+                    let device_id = format!("dev-{key}");
+                    let blockdev = format!(
+                        "driver={},node-name={node_name},read-only={ro},file.driver={file_driver},file.read-only={ro},file.filename={}",
+                        vol.format, vol.host_path
                     );
-                    self.arg("-drive").arg(opts);
-                    disk_index += 1;
+                    let dev = format!("virtio-blk-pci,id={device_id},drive={node_name}");
+                    self.arg("-blockdev").arg(blockdev);
+                    self.arg("-device").arg(dev);
                 }
                 VmVolumeKind::Filesystem => {
-                    let fsdev_id = format!("fs{}", idx + 1);
-                    let mut fsdev_opts = format!(
-                        "local,id={fsdev_id},path={},security_model=none",
-                        vol.host_path
-                    );
-                    if vol.read_only {
-                        fsdev_opts.push_str(",readonly=on");
+                    if vol.fs_backend == VmFsBackend::Virtio9p {
+                        let fsdev_id = format!("fs{}", idx + 1);
+                        let mut fsdev_opts = format!(
+                            "local,id={fsdev_id},path={},security_model=none",
+                            vol.host_path
+                        );
+                        if vol.read_only {
+                            fsdev_opts.push_str(",readonly=on");
+                        }
+                        let device_opts =
+                            format!("virtio-9p-pci,fsdev={fsdev_id},mount_tag={}", vol.mount_tag);
+                        self.arg("-fsdev").arg(fsdev_opts);
+                        self.arg("-device").arg(device_opts);
                     }
-                    let device_opts =
-                        format!("virtio-9p-pci,fsdev={fsdev_id},mount_tag={}", vol.mount_tag);
-                    self.arg("-fsdev").arg(fsdev_opts);
-                    self.arg("-device").arg(device_opts);
                 }
             }
+        }
+        self
+    }
+}
+
+impl QemuArgs<Vec<tugboat_runtime_common::virtiofs::VirtiofsSocketSpec>> for Command {
+    fn qemu_args(
+        &mut self,
+        specs: &Vec<tugboat_runtime_common::virtiofs::VirtiofsSocketSpec>,
+    ) -> &mut Self {
+        for (idx, spec) in specs.iter().enumerate() {
+            let char_id = format!("char-fs{}", idx + 1);
+            self.arg("-chardev").arg(format!(
+                "socket,id={char_id},path={}",
+                spec.socket_path.display()
+            ));
+            self.arg("-device").arg(format!(
+                "vhost-user-fs-pci,queue-size=1024,chardev={char_id},tag={}",
+                spec.mount_tag
+            ));
         }
         self
     }
@@ -341,6 +462,7 @@ mod tests {
             restore_handle: restore_handle.map(str::to_string),
             restore_source_id: restore_source_id.map(str::to_string),
             user: VmExecUser::default(),
+            netns_dir: None,
         }
     }
 
@@ -391,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn block_volume_path_is_forwarded_to_drive_args() {
+    fn block_volume_path_is_forwarded_to_blockdev_args() {
         let mut command = Command::new("qemu-system-x86_64");
         command.qemu_args(&vec![VmVolumeConfig::block(
             "/var/lib/tugboat-agent/csi/ship-uid/data-disk.block",
@@ -404,11 +526,20 @@ mod tests {
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
 
+        let key = tugboat_vm_runtime_interface::hotplug::sanitize_identifier(
+            "/var/lib/tugboat-agent/csi/ship-uid/data-disk.block",
+        );
+        let node_name = tugboat_vm_runtime_interface::hotplug::qemu_block_node_name(&key);
+        assert!(node_name.len() <= 31);
         assert_eq!(
             args,
             vec![
-                "-drive".to_string(),
-                "if=virtio,format=raw,index=1,media=disk,readonly=on,file=/var/lib/tugboat-agent/csi/ship-uid/data-disk.block".to_string(),
+                "-blockdev".to_string(),
+                format!(
+                    "driver=raw,node-name={node_name},read-only=true,file.driver=file,file.read-only=true,file.filename=/var/lib/tugboat-agent/csi/ship-uid/data-disk.block"
+                ),
+                "-device".to_string(),
+                format!("virtio-blk-pci,id=dev-{key},drive={node_name}"),
             ]
         );
     }
@@ -416,11 +547,13 @@ mod tests {
     #[test]
     fn filesystem_volume_path_is_forwarded_to_9p_args() {
         let mut command = Command::new("qemu-system-x86_64");
-        command.qemu_args(&vec![VmVolumeConfig::filesystem(
+        let mut volume = VmVolumeConfig::filesystem(
             "/var/lib/tugboat-agent/csi/ship-uid/data-disk.fs",
             "data-disk",
             false,
-        )]);
+        );
+        volume.fs_backend = super::VmFsBackend::Virtio9p;
+        command.qemu_args(&vec![volume]);
 
         let args = command
             .get_args()
@@ -434,6 +567,40 @@ mod tests {
                 "local,id=fs1,path=/var/lib/tugboat-agent/csi/ship-uid/data-disk.fs,security_model=none".to_string(),
                 "-device".to_string(),
                 "virtio-9p-pci,fsdev=fs1,mount_tag=data-disk".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn virtiofs_socket_specs_are_forwarded_to_vhost_user_fs_args() {
+        let mut command = Command::new("qemu-system-x86_64");
+        command.qemu_args(&vec![
+            tugboat_runtime_common::virtiofs::VirtiofsSocketSpec {
+                shared_dir: std::path::PathBuf::from(
+                    "/var/lib/tugboat-agent/csi/ship-uid/data-disk.fs",
+                ),
+                socket_path: std::path::PathBuf::from(
+                    "/var/run/tugboat/runtime/virtiofs/ship-uid/data-disk.sock",
+                ),
+                mount_tag: "data-disk".to_string(),
+                read_only: false,
+                cache_mode: "never".to_string(),
+            },
+        ]);
+
+        let args = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            args,
+            vec![
+                "-chardev".to_string(),
+                "socket,id=char-fs1,path=/var/run/tugboat/runtime/virtiofs/ship-uid/data-disk.sock"
+                    .to_string(),
+                "-device".to_string(),
+                "vhost-user-fs-pci,queue-size=1024,chardev=char-fs1,tag=data-disk".to_string(),
             ]
         );
     }

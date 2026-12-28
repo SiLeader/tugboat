@@ -21,46 +21,50 @@
 
 use super::types::CsiError;
 use dashmap::DashMap;
-use std::fs::{create_dir_all, remove_dir, remove_file, rename};
-use std::io;
+use std::fs::{File, OpenOptions, create_dir_all, remove_dir, remove_file, rename};
+use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::Mutex;
 
-/// A globally-shared map of per-ship state locks.
-/// Ensures that all state file operations (read, write, delete) on a ship
-/// are serialized and atomic.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A globally-shared map of per-ship and per-volume state locks.
+/// Ensures lock ordering `volume_lock` -> `ship_lock` to prevent deadlocks.
 pub(crate) struct StateManager {
     /// Per-ship async locks: Arc<Mutex<()>>
-    /// Accessed via DashMap for cheap concurrent access without global lock
     locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    /// Per-global-volume async locks: Arc<Mutex<()>>
+    volume_locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl StateManager {
     pub(crate) fn new() -> Self {
         Self {
             locks: Arc::new(DashMap::new()),
+            volume_locks: Arc::new(DashMap::new()),
         }
     }
 
-    /// Acquire a per-ship state lock, creating it if needed.
-    /// Returns an Arc that can be cloned to share the lock across tasks.
-    fn get_lock(&self, ship_id: &str) -> Arc<Mutex<()>> {
-        // Check if lock already exists (fast path - no allocation)
-        if let Some(lock) = self.locks.get(ship_id) {
+    fn get_from(map: &DashMap<String, Arc<Mutex<()>>>, key: &str) -> Arc<Mutex<()>> {
+        if let Some(lock) = map.get(key) {
             return lock.clone();
         }
-
-        // Lock doesn't exist, create a new one
         let new_lock = Arc::new(Mutex::new(()));
-        // Entry API handles race: if another task inserts first, use theirs
-        match self.locks.entry(ship_id.to_string()) {
+        match map.entry(key.to_string()) {
             dashmap::mapref::entry::Entry::Occupied(occupied) => occupied.get().clone(),
-            dashmap::mapref::entry::Entry::Vacant(vacant) => {
-                let inserted = vacant.insert(new_lock.clone());
-                inserted.clone()
-            }
+            dashmap::mapref::entry::Entry::Vacant(vacant) => vacant.insert(new_lock).clone(),
         }
+    }
+
+    fn get_lock(&self, ship_id: &str) -> Arc<Mutex<()>> {
+        Self::get_from(&self.locks, ship_id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn volume_lock(&self, volume_key: &str) -> Arc<Mutex<()>> {
+        Self::get_from(&self.volume_locks, volume_key)
     }
 
     /// Execute a closure with the per-ship state lock held.
@@ -74,12 +78,16 @@ impl StateManager {
         operation()
     }
 
-    /// Remove the lock entry for a ship once its backing state directory is gone.
-    /// This prevents the per-ship lock map from growing indefinitely in long-running
-    /// agents with high ship churn. Ship IDs are UUIDs that are never reused, so no
-    /// further state operations can occur for this ship after cleanup.
+    /// Remove the lock entry for a ship only when no other task holds a reference to it.
     pub(crate) fn remove_lock(&self, ship_id: &str) {
-        self.locks.remove(ship_id);
+        self.locks
+            .remove_if(ship_id, |_, lock| Arc::strong_count(lock) == 1);
+    }
+
+    /// Remove the global volume lock entry only when no other task holds a reference to it.
+    pub(crate) fn remove_volume_lock(&self, volume_key: &str) {
+        self.volume_locks
+            .remove_if(volume_key, |_, lock| Arc::strong_count(lock) == 1);
     }
 }
 
@@ -87,41 +95,50 @@ impl Clone for StateManager {
     fn clone(&self) -> Self {
         Self {
             locks: self.locks.clone(),
+            volume_locks: self.volume_locks.clone(),
         }
     }
 }
 
-/// Atomically write a JSON file using temp file + atomic rename.
-/// If the write fails, the temp file is cleaned up (not left behind).
+/// Atomically write a JSON file using a unique PID+counter temp file, `fsync` of the file,
+/// atomic rename, and `fsync` of the parent directory.
 pub(crate) fn atomic_write_json<T: serde::Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), CsiError> {
-    // Create parent directory if needed
     if let Some(parent) = path.parent() {
         create_dir_all(parent)?;
     }
 
-    // Write to temp file first (so partial write doesn't corrupt target file)
-    let temp_path = path.with_extension("tmp");
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("state.json");
+    let temp_path = path.with_file_name(format!(".{file_name}.tmp-{}-{seq}", std::process::id()));
     let json_bytes = serde_json::to_vec(value)?;
 
-    match std::fs::write(&temp_path, json_bytes) {
-        Ok(()) => {
-            // Atomic rename: either succeeds entirely or fails entirely (syscall level)
-            rename(&temp_path, path).map_err(|e| {
-                // Clean up temp file if rename failed (best-effort)
-                let _ = remove_file(&temp_path);
-                CsiError::Io(e)
-            })?;
-            Ok(())
+    let write_res = (|| -> Result<(), CsiError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        file.write_all(&json_bytes)?;
+        file.sync_all()?;
+        drop(file);
+        rename(&temp_path, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
-        Err(e) => {
-            // Write failed, try to clean up temp file (best-effort)
-            let _ = remove_file(&temp_path);
-            Err(CsiError::Io(e))
-        }
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = remove_file(&temp_path);
     }
+    write_res
 }
 
 /// Safely remove a file, ignoring NotFound errors (idempotent).

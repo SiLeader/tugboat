@@ -14,10 +14,12 @@
 
 use crate::manifests::meta::v1::{ObjectMeta, Time, TypeMeta};
 
+pub mod cni;
 pub mod manifests;
 pub mod resource_api;
 pub mod resource_version;
 pub mod sized;
+pub mod timestamp;
 pub mod validators;
 
 pub const NODE_ARCH_LABEL_KEY: &str = "tugboat.cloud/arch";
@@ -226,6 +228,7 @@ mod tests {
     use crate::manifests::snapshot::v1::{
         VolumeSnapshot, VolumeSnapshotClass, VolumeSnapshotContent,
     };
+    use crate::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
     use crate::{ObjectMetaResource, ShipMigrationExt, resource_api};
     use serde_json::json;
 
@@ -275,6 +278,9 @@ mod tests {
         assert_static_descriptor!(VolumeSnapshot, resource_api::VOLUME_SNAPSHOT);
         assert_static_descriptor!(VolumeSnapshotContent, resource_api::VOLUME_SNAPSHOT_CONTENT);
         assert_static_descriptor!(VolumeSnapshotClass, resource_api::VOLUME_SNAPSHOT_CLASS);
+        assert_static_descriptor!(CsiDriver, resource_api::CSI_DRIVER);
+        assert_static_descriptor!(CsiNode, resource_api::CSI_NODE);
+        assert_static_descriptor!(VolumeAttachment, resource_api::VOLUME_ATTACHMENT);
     }
 
     #[test]

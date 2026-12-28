@@ -9,9 +9,14 @@ tonic.workspace = true
 prost.workspace = true
 tonic-prost.workspace = true
 prost-types.workspace = true
-tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["fs", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tower = "0.5.3"
 hyper-util = "0.1.20"
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+sha2.workspace = true
+url.workspace = true
 
 thiserror.workspace = true
 

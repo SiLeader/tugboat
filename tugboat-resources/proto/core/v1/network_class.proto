@@ -42,30 +42,54 @@ message ClusterNetworkClass {
 }
 
 message NetworkClassSpec {
+  // Configuration source: exactly one of cni_config, existing_network, or bridge must be set.
+  // (Avoid protobuf oneof so prost/serde/utoipa keep flat camelCase JSON.)
+  optional string cni_config = 1;
+  optional string existing_network = 2;
+  optional BridgeNetworkSpec bridge = 3;
+  optional VmNetworkBinding binding = 4;
+  map<string, string> cni_args = 5;
+  repeated NetworkPortMapping port_mappings = 6;
+}
+
+message BridgeNetworkSpec {
   string subnet = 1;
-  repeated NetworkClassRoute routes = 2;
-  optional bool internet_access = 3;
-  optional bool cluster_network = 4;
-  string cni_plugin = 5;
-  optional FlannelNetworkClass flannel = 6;
+  optional string gateway = 2;
+  repeated NetworkClassRoute routes = 3;
+  optional bool is_gateway = 4;
+  optional bool ip_masquerade = 5;
+  optional bool hairpin_mode = 6;
+  optional uint32 mtu = 7;
+  optional bool port_mappings = 8;
+  optional string bridge = 9;
 }
 
 message NetworkClassRoute {
   string destination = 1;
+  optional string gateway = 2;
 }
 
-message FlannelNetworkClass {
-  string subnet_file = 1;
-  string data_dir = 2;
-  optional bool hairpin_mode = 3;
-  optional bool default_gateway = 4;
-  optional bool port_mappings = 5;
+message VmNetworkBinding {
+  // "TcRedirect" (default), "Bridge", "Masquerade", "Macvtap"
+  optional string mode = 1;
+  // "Dhcp" (default), "None"
+  optional string guest_config_mode = 2;
+  optional string masquerade_cidr = 3;
+  optional uint32 mtu = 4;
+}
+
+message NetworkPortMapping {
+  uint32 host_port = 1;
+  uint32 container_port = 2;
+  string protocol = 3;
+  optional string host_ip = 4;
 }
 
 message NetworkClassStatus {
   repeated NetworkClassCondition conditions = 1;
   repeated string ready_nodes = 2;
   repeated NetworkClassNodePluginStatus nodes_status = 3;
+  repeated string required_plugins = 4;
 }
 
 message NetworkClassNodePluginStatus {

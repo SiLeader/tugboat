@@ -20,7 +20,10 @@ metadata:
   namespace: demo
   name: internal-network
 spec:
-  subnet: 10.200.0.0/24
-  cniPlugin: bridge
-  internetAccess: false
-  clusterNetwork: true
+  bridge:
+    subnet: 10.200.0.0/24
+    isGateway: true
+    ipMasquerade: false
+  binding:
+    mode: TcRedirect
+    guestConfigMode: Dhcp

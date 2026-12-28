@@ -12,10 +12,34 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[derive(Debug, Clone, Default, serde::Deserialize)]
+use std::time::Duration;
+
+fn default_state_dir() -> String {
+    "/var/lib/tugboat-agent/cni".to_string()
+}
+
+fn default_command_timeout_seconds() -> u64 {
+    30
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
 pub struct CniOperatorConfig {
     #[serde(default)]
     pub(crate) location: LocationConfig,
+    #[serde(default = "default_state_dir")]
+    pub state_dir: String,
+    #[serde(default = "default_command_timeout_seconds")]
+    pub command_timeout_seconds: u64,
+}
+
+impl Default for CniOperatorConfig {
+    fn default() -> Self {
+        Self {
+            location: LocationConfig::default(),
+            state_dir: default_state_dir(),
+            command_timeout_seconds: default_command_timeout_seconds(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -36,6 +60,14 @@ impl Default for LocationConfig {
 }
 
 impl CniOperatorConfig {
+    pub fn with_locations(bin: String, config: String, netns: String, state_dir: String) -> Self {
+        Self {
+            location: LocationConfig { bin, config, netns },
+            state_dir,
+            command_timeout_seconds: default_command_timeout_seconds(),
+        }
+    }
+
     pub fn bin_dir(&self) -> &str {
         &self.location.bin
     }
@@ -46,5 +78,13 @@ impl CniOperatorConfig {
 
     pub fn netns_dir(&self) -> &str {
         &self.location.netns
+    }
+
+    pub fn state_dir(&self) -> &str {
+        &self.state_dir
+    }
+
+    pub fn command_timeout(&self) -> Duration {
+        Duration::from_secs(self.command_timeout_seconds.max(1))
     }
 }

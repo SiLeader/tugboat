@@ -15,8 +15,8 @@
 pub mod v1 {
     use crate::validators::{
         HasNodeAffinity, HasReclaimPolicy, HasVolumeBindingMode, NameValidator,
-        NamespaceProhibitedValidator, NodeAffinityValidator, ReclaimPolicyValidator,
-        ShipSchedulingValidator, Validator, VolumeBindingModeValidator,
+        NamespaceProhibitedValidator, NetworkClassSpecValidator, NodeAffinityValidator,
+        ReclaimPolicyValidator, ShipSchedulingValidator, Validator, VolumeBindingModeValidator,
     };
     use crate::{apply_resource, apply_validators, resource_api};
 
@@ -47,8 +47,17 @@ pub mod v1 {
 
     apply_validators!(ConfigMap, validators NameValidator);
     apply_validators!(Namespace, validators NameValidator, NamespaceProhibitedValidator);
-    apply_validators!(NetworkClass, validators NameValidator);
-    apply_validators!(ClusterNetworkClass, validators NameValidator, NamespaceProhibitedValidator);
+    apply_validators!(
+        NetworkClass,
+        validators NameValidator,
+        NetworkClassSpecValidator
+    );
+    apply_validators!(
+        ClusterNetworkClass,
+        validators NameValidator,
+        NamespaceProhibitedValidator,
+        NetworkClassSpecValidator
+    );
     apply_validators!(Node, validators NameValidator, NamespaceProhibitedValidator);
     apply_validators!(
         PersistentVolume,
@@ -107,7 +116,32 @@ pub mod v1 {
             }
         }
     }
-    apply_validators!(Ship, validators NameValidator, ShipSchedulingValidator);
+    pub struct ShipNetworkClassRefValidator;
+    impl Validator<Ship> for ShipNetworkClassRefValidator {
+        fn validate(&self, value: &Ship) -> bool {
+            let Some(spec) = value.spec.as_ref() else {
+                return true;
+            };
+            let mut seen = std::collections::HashSet::new();
+            for reference in &spec.network_class_ref {
+                let group = if reference.api_group.is_empty() {
+                    "core"
+                } else {
+                    reference.api_group.as_str()
+                };
+                if !seen.insert((group, reference.kind.as_str(), reference.name.as_str())) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+    apply_validators!(
+        Ship,
+        validators NameValidator,
+        ShipSchedulingValidator,
+        ShipNetworkClassRefValidator
+    );
     apply_validators!(ShipClass, validators NameValidator, NamespaceProhibitedValidator);
     apply_validators!(
         ShipSnapshot,
@@ -434,6 +468,47 @@ pub mod v1 {
                 ..Default::default()
             });
             assert!(!snap.validate());
+        }
+
+        #[test]
+        fn ship_rejects_duplicate_network_class_refs() {
+            use crate::manifests::core::v1::{Ship, ShipNetworkClassReference, ShipSpec};
+            let make_ref = |api_group: &str, kind: &str, name: &str| ShipNetworkClassReference {
+                api_group: api_group.to_string(),
+                kind: kind.to_string(),
+                name: name.to_string(),
+            };
+            let valid = Ship {
+                object_meta: Some(ObjectMeta {
+                    name: Some("ship-a".to_string()),
+                    ..Default::default()
+                }),
+                spec: Some(ShipSpec {
+                    network_class_ref: vec![
+                        make_ref("", "NetworkClass", "net-a"),
+                        make_ref("core", "NetworkClass", "net-b"),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(valid.validate());
+
+            let dup = Ship {
+                object_meta: Some(ObjectMeta {
+                    name: Some("ship-a".to_string()),
+                    ..Default::default()
+                }),
+                spec: Some(ShipSpec {
+                    network_class_ref: vec![
+                        make_ref("", "NetworkClass", "net-a"),
+                        make_ref("core", "NetworkClass", "net-a"),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert!(!dup.validate());
         }
     }
 }

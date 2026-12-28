@@ -43,30 +43,18 @@ impl ShipReconciler {
             .clone()
             .unwrap_or_else(|| "default".to_string());
 
-        // Tear down CNI network interfaces (best-effort).
-        if let Some(spec) = ship.spec.as_ref() {
-            match self.get_related_network_classes(&namespace, spec).await {
-                Ok(network_classes) => {
-                    let networks = self.cni.create_network_configs(ship_id, network_classes);
-                    if let Err(err) = self.cni.del(ship_id, networks).await {
-                        warn!(
-                            "Failed to tear down CNI networks for ship '{}': {}",
-                            ship_id, err
-                        );
-                    }
-                }
-                Err(err) => {
-                    warn!(
-                        "Failed to resolve network classes for deleting ship '{}': {}",
-                        ship_id, err
-                    );
-                }
-            }
-        }
-
+        // Stop/delete the VM runtime FIRST so the TAP fd is closed before teardown.
         let mut published_volumes = self.runtime_operator.delete(ship_id.clone()).await?;
         if published_volumes.is_empty() {
             published_volumes = self.csi.load_published_volumes(ship_id).await?;
+        }
+
+        // Tear down CNI networks from local persisted state (never re-fetch NetworkClass from API).
+        if let Err(err) = self.cni.del_all_for_ship(ship_id).await {
+            warn!(
+                "Failed to tear down CNI networks for ship '{}': {}",
+                ship_id, err
+            );
         }
 
         let (volumes, controller_publish_secrets) = self

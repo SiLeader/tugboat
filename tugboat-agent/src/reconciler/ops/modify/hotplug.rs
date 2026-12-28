@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::csi::{PublishedVolume, access_type_from_volume_mode};
+use crate::csi::{PublishedAccessType, PublishedVolume, access_type_from_volume_mode};
 use crate::reconciler::ShipReconciler;
 use crate::reconciler::error::ReconcileError;
 use crate::reconciler::ops::hotplug::{HotplugBaseline, HotplugDesired, classify_hotplug_changes};
@@ -95,32 +95,42 @@ impl ShipReconciler {
             return Ok(false);
         };
 
-        let baseline = HotplugBaseline {
-            current_cpu_cores: ship
-                .status
-                .as_ref()
-                .and_then(|status| status.actual_allocation.as_ref())
-                .and_then(|alloc| alloc.cpu_cores)
-                .unwrap_or(ship_class_cpu_cores(&prepared.old_class)?),
-            current_memory_bytes: ship
-                .status
-                .as_ref()
-                .and_then(|status| status.actual_allocation.as_ref())
-                .and_then(|alloc| alloc.memory_size.as_deref())
-                .and_then(parse_memory_size)
-                .unwrap_or(ship_class_memory_bytes(&prepared.old_class)?),
-            current_nic_ids: current_nic_ids(
-                ship,
-                ship_id,
-                &prepared.old_spec,
-                &prepared.old_network_classes,
-            ),
-            current_volume_ids: current_volume_ids(
-                ship,
-                &prepared.old_spec,
-                &prepared.current_published_volumes,
-            )?,
-        };
+        let persisted_states = self.cni.load_ship_states(ship_id).unwrap_or_default();
+        let baseline =
+            HotplugBaseline {
+                current_cpu_cores: ship
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.actual_allocation.as_ref())
+                    .and_then(|alloc| alloc.cpu_cores)
+                    .unwrap_or(ship_class_cpu_cores(&prepared.old_class)?),
+                current_memory_bytes: ship
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.actual_allocation.as_ref())
+                    .and_then(|alloc| alloc.memory_size.as_deref())
+                    .and_then(parse_memory_size)
+                    .unwrap_or(ship_class_memory_bytes(&prepared.old_class)?),
+                current_nic_ids: current_nic_ids(
+                    ship,
+                    ship_id,
+                    &prepared.old_spec,
+                    &prepared.old_network_classes,
+                    &persisted_states,
+                ),
+                current_volume_ids: current_volume_ids(
+                    ship,
+                    &prepared.old_spec,
+                    &prepared.current_published_volumes,
+                )?,
+                has_virtiofs_volumes: prepared
+                    .current_published_volumes
+                    .iter()
+                    .any(|v| v.access_type == PublishedAccessType::Filesystem)
+                    || prepared.old_spec.volumes.iter().any(|v| {
+                        v.config_map.is_some() || v.secret.is_some() || v.projected.is_some()
+                    }),
+            };
 
         let plan = classify_hotplug_changes(
             ship_id,
@@ -176,19 +186,66 @@ impl ShipReconciler {
             return Ok(false);
         };
 
+        let mut applied_added_networks = Vec::new();
+        let exec_user = tugboat_vm_runtime_interface::run::VmExecUser::default();
         for plan in &prepared.added_network_plans {
-            if let Err(err) = self.cni.add_single(ship_id, plan.clone()).await {
-                self.handle_hotplug_recreate_failure(
-                    ship,
+            match self
+                .cni
+                .add_single(
                     ship_id,
+                    &prepared.ship_name,
                     namespace,
-                    &prepared,
-                    format!("Failed to prepare hotplug network: {err}"),
-                    "Hotplug preparation failed",
+                    plan.clone(),
+                    &exec_user,
                 )
-                .await?;
-                return Ok(true);
+                .await
+            {
+                Ok((vm_net, _)) => applied_added_networks.push(vm_net),
+                Err(err) => {
+                    self.handle_hotplug_recreate_failure(
+                        ship,
+                        ship_id,
+                        namespace,
+                        &prepared,
+                        format!("Failed to prepare hotplug network: {err}"),
+                        "Hotplug preparation failed",
+                    )
+                    .await?;
+                    return Ok(true);
+                }
             }
+        }
+        let mut hotplug_req = hotplug_req;
+        let mut updated_allocation = plan.actual_allocation.clone();
+        if !applied_added_networks.is_empty() {
+            // Replace planned MAC IDs with CNI-assigned real MACs (keeping `nic-` prefix)
+            // so subsequent hot-unplug sends the exact runtime device ID.
+            for (planned, added) in prepared
+                .added_network_plans
+                .iter()
+                .zip(applied_added_networks.iter())
+            {
+                let planned_id = format!(
+                    "nic-{}",
+                    tugboat_vm_runtime_interface::hotplug::sanitize_identifier(
+                        &planned.vm.mac_address
+                    )
+                );
+                let real_id = format!(
+                    "nic-{}",
+                    tugboat_vm_runtime_interface::hotplug::sanitize_identifier(&added.mac_address)
+                );
+                if let Some(slot) = updated_allocation
+                    .nic_ids
+                    .iter_mut()
+                    .find(|id| *id == &planned_id)
+                {
+                    *slot = real_id;
+                } else if !updated_allocation.nic_ids.contains(&real_id) {
+                    updated_allocation.nic_ids.push(real_id);
+                }
+            }
+            hotplug_req.nics_added = applied_added_networks;
         }
 
         if let Err(err) = self.runtime_operator.hotplug(hotplug_req).await {
@@ -204,21 +261,14 @@ impl ShipReconciler {
             return Ok(true);
         }
 
-        let old_network_plans = self
-            .cni
-            .create_network_configs(ship_id, prepared.old_network_classes.clone());
-        let removed_network_plans = old_network_plans
+        let persisted_states = self.cni.load_ship_states(ship_id).unwrap_or_default();
+        for state in persisted_states
             .into_iter()
-            .filter(|plan| {
-                prepared
-                    .removed_network_keys
-                    .contains(&network_class_info_key(&plan.info))
-            })
-            .collect::<Vec<_>>();
-        for plan in removed_network_plans {
-            let iface_name = plan.vm.iface_name.clone();
-            let network_key = network_class_info_key(&plan.info);
-            if let Err(err) = self.cni.del_single(ship_id, plan).await {
+            .filter(|s| prepared.removed_network_keys.contains(&s.network_key))
+        {
+            let iface_name = state.ifname.clone();
+            let network_key = state.network_key.clone();
+            if let Err(err) = self.cni.del_single_by_ifname(ship_id, &iface_name).await {
                 self.handle_hotplug_recreate_failure(
                     ship,
                     ship_id,
@@ -289,13 +339,8 @@ impl ShipReconciler {
             )
             .await;
 
-        self.patch_hotplug_success_status(
-            namespace,
-            &prepared.ship_name,
-            ship,
-            plan.actual_allocation,
-        )
-        .await?;
+        self.patch_hotplug_success_status(namespace, &prepared.ship_name, ship, updated_allocation)
+            .await?;
 
         self.check_pending_volume_expansions(ship_id, namespace, &prepared.ship_name, new_spec)
             .await;
@@ -414,11 +459,9 @@ impl ShipReconciler {
             .into_iter()
             .filter(|info| added_network_keys.contains(&network_class_info_key(info)))
             .collect::<Vec<_>>();
-        let added_network_plans = self.cni.create_network_configs_from_index(
-            ship_id,
-            old_spec.network_class_ref.len(),
-            added_network_classes,
-        );
+        let added_network_plans = self
+            .cni
+            .create_network_configs_for_hotplug(ship_id, added_network_classes);
 
         Ok((added_network_plans, removed_network_keys))
     }
@@ -524,6 +567,26 @@ impl ShipReconciler {
                 "status": {
                     "actualAllocation": status.actual_allocation,
                     "conditions": status.conditions,
+                    "ips": self
+                        .cni
+                        .load_ship_states(
+                            ship.object_meta()
+                                .as_ref()
+                                .and_then(|m| m.uid.as_deref())
+                                .unwrap_or(ship_name),
+                        )
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|s| {
+                            let ipv4 = s.result.ipv4().and_then(|ip| ip.ip_addr().map(|a| a.to_string()));
+                            let ipv6 = s.result.ipv6().and_then(|ip| ip.ip_addr().map(|a| a.to_string()));
+                            (ipv4.is_some() || ipv6.is_some()).then_some(tugboat_resources::manifests::core::v1::ShipIp {
+                                nic: s.ifname,
+                                ipv4,
+                                ipv6,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
                 }
             }),
         )
@@ -573,7 +636,11 @@ async fn best_effort_cleanup_hotplug_additions(
     volumes: &[VolumeInfo],
 ) {
     for plan in added_network_plans.iter().rev() {
-        if let Err(err) = reconciler.cni.del_single(ship_id, plan.clone()).await {
+        if let Err(err) = reconciler
+            .cni
+            .del_single_by_ifname(ship_id, &plan.vm.iface_name)
+            .await
+        {
             warn!(
                 "Failed to clean up hotplug network preparation for ship '{}': {}",
                 ship_id, err

@@ -17,6 +17,7 @@ use tugboat_resources::manifests::core::v1::{
     ClusterNetworkClass, NetworkClass, Node, PersistentVolume, PersistentVolumeClaim, RuntimeClass,
     Ship, ShipClass, StorageClass,
 };
+use tugboat_resources::manifests::storage::v1::{CsiDriver, CsiNode, VolumeAttachment};
 
 pub(crate) struct Cache {
     client: TugboatClient,
@@ -29,6 +30,9 @@ pub(crate) struct Cache {
     persistent_volume_claims: Vec<PersistentVolumeClaim>,
     persistent_volumes: Vec<PersistentVolume>,
     storage_classes: Vec<StorageClass>,
+    csi_nodes: Vec<CsiNode>,
+    csi_drivers: Vec<CsiDriver>,
+    volume_attachments: Vec<VolumeAttachment>,
 }
 
 impl Cache {
@@ -44,6 +48,9 @@ impl Cache {
             persistent_volume_claims: Vec::new(),
             persistent_volumes: Vec::new(),
             storage_classes: Vec::new(),
+            csi_nodes: Vec::new(),
+            csi_drivers: Vec::new(),
+            volume_attachments: Vec::new(),
         }
     }
 
@@ -57,6 +64,9 @@ impl Cache {
         let pvc_api: Api<PersistentVolumeClaim> = Api::all(self.client.clone());
         let pv_api: Api<PersistentVolume> = Api::all(self.client.clone());
         let storage_class_api: Api<StorageClass> = Api::all(self.client.clone());
+        let csi_node_api: Api<CsiNode> = Api::all(self.client.clone());
+        let csi_driver_api: Api<CsiDriver> = Api::all(self.client.clone());
+        let volume_attachment_api: Api<VolumeAttachment> = Api::all(self.client.clone());
 
         self.cluster_network_classes = cluster_network_class_api.list().await?;
         self.network_classes = network_class_api.list().await?;
@@ -67,10 +77,14 @@ impl Cache {
         self.persistent_volume_claims = pvc_api.list().await?;
         self.persistent_volumes = pv_api.list().await?;
         self.storage_classes = storage_class_api.list().await?;
+        self.csi_nodes = csi_node_api.list().await?;
+        self.csi_drivers = csi_driver_api.list().await?;
+        self.volume_attachments = volume_attachment_api.list().await?;
 
         tracing::debug!(
             "Cache refreshed: {} cluster network classes, {} network classes, {} runtime classes, \
-             {} nodes, {} ships, {} ship classes, {} pvcs, {} pvs, {} storage classes",
+             {} nodes, {} ships, {} ship classes, {} pvcs, {} pvs, {} storage classes, \
+             {} csi nodes, {} csi drivers, {} volume attachments",
             self.cluster_network_classes.len(),
             self.network_classes.len(),
             self.runtime_classes.len(),
@@ -80,6 +94,9 @@ impl Cache {
             self.persistent_volume_claims.len(),
             self.persistent_volumes.len(),
             self.storage_classes.len(),
+            self.csi_nodes.len(),
+            self.csi_drivers.len(),
+            self.volume_attachments.len(),
         );
 
         Ok(())
@@ -131,5 +148,17 @@ impl Cache {
 
     pub fn storage_classes(&self) -> &[StorageClass] {
         &self.storage_classes
+    }
+
+    pub fn csi_nodes(&self) -> &[CsiNode] {
+        &self.csi_nodes
+    }
+
+    pub fn csi_drivers(&self) -> &[CsiDriver] {
+        &self.csi_drivers
+    }
+
+    pub fn volume_attachments(&self) -> &[VolumeAttachment] {
+        &self.volume_attachments
     }
 }

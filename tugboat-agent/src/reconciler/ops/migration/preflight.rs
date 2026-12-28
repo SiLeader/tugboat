@@ -107,26 +107,21 @@ pub(super) fn validate_target_network_capability(
     let mut required_plugins = BTreeSet::from(["loopback".to_string()]);
 
     for network_class in network_classes {
-        let plugin = normalized_plugin(&network_class.spec);
-        if plugin.eq_ignore_ascii_case("bridge") {
-            required_plugins.insert("bridge".to_string());
-        } else if plugin.eq_ignore_ascii_case("flannel") {
-            required_plugins.insert("bridge".to_string());
-            required_plugins.insert("flannel".to_string());
-            if network_class
-                .spec
-                .flannel
-                .as_ref()
-                .and_then(|flannel| flannel.port_mappings)
-                .unwrap_or(false)
-            {
-                required_plugins.insert("portmap".to_string());
+        match tugboat_resources::cni::extract_required_plugins(
+            &network_class.spec,
+            Some(target_node),
+        ) {
+            Ok(plugins) => {
+                for plugin in plugins {
+                    required_plugins.insert(plugin);
+                }
             }
-        } else {
-            return Some(format!(
-                "network class '{}' requires unsupported cniPlugin '{}'",
-                network_class.name, plugin
-            ));
+            Err(reason) => {
+                return Some(format!(
+                    "network class '{}' is incompatible with target node: {reason}",
+                    network_class.name
+                ));
+            }
         }
     }
 
@@ -142,6 +137,12 @@ pub(super) fn validate_target_network_capability(
 pub(super) fn validate_storage_eligibility(volumes: &[VolumeInfo]) -> Option<String> {
     for volume in volumes {
         let Some(volume) = volume.persistent_volume_claim() else {
+            if let Some(mat) = volume.materialized() {
+                return Some(format!(
+                    "volume '{}' uses a materialized Filesystem (virtiofs) mount, which is not supported for live migration",
+                    mat.name
+                ));
+            }
             continue;
         };
 
@@ -160,6 +161,18 @@ pub(super) fn validate_storage_eligibility(volumes: &[VolumeInfo]) -> Option<Str
             return Some(format!(
                 "persistent volume claim '{}' must use shared storage with '{}' access on both the claim and persistent volume for live migration",
                 volume.claim_name, READ_WRITE_MANY
+            ));
+        }
+
+        if volume
+            .volume
+            .volume_mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("Filesystem"))
+        {
+            return Some(format!(
+                "persistent volume claim '{}' uses Filesystem (virtiofs) mode, which is not supported for live migration",
+                volume.claim_name
             ));
         }
     }
@@ -333,11 +346,6 @@ pub(super) fn normalize_architecture(arch: &str) -> String {
         "aarch64" | "arm64" => "arm64".to_string(),
         other => other.to_string(),
     }
-}
-
-fn normalized_plugin(spec: &tugboat_resources::manifests::core::v1::NetworkClassSpec) -> &str {
-    let plugin = spec.cni_plugin.trim();
-    if plugin.is_empty() { "bridge" } else { plugin }
 }
 
 fn require_plugin_ready(statuses: &[NodeCniPluginStatus], plugin: &str) -> Option<String> {

@@ -58,12 +58,14 @@ pub mod v1 {
         where
             S: serde::Serializer,
         {
-            if let Some(dt) = ::chrono::DateTime::from_timestamp(self.seconds, self.nanos as u32) {
-                serializer.serialize_str(&dt.to_rfc3339())
-            } else {
-                use serde::ser::Error;
-                Err(S::Error::custom("invalid timestamp"))
+            use serde::ser::Error;
+
+            if !(0..1_000_000_000).contains(&self.nanos) {
+                return Err(S::Error::custom("invalid timestamp"));
             }
+            let timestamp = ::jiff::Timestamp::new(self.seconds, self.nanos)
+                .map_err(|_| S::Error::custom("invalid timestamp"))?;
+            serializer.serialize_str(&crate::timestamp::to_rfc3339(timestamp))
         }
     }
 
@@ -73,13 +75,15 @@ pub mod v1 {
             D: serde::Deserializer<'de>,
         {
             let s = String::deserialize(deserializer)?;
-            let dt =
-                ::chrono::DateTime::parse_from_rfc3339(&s).map_err(serde::de::Error::custom)?;
-            let dt_utc = dt.with_timezone(&::chrono::Utc);
-            Ok(Time {
-                seconds: dt_utc.timestamp(),
-                nanos: dt_utc.timestamp_subsec_nanos() as i32,
-            })
+            let timestamp: ::jiff::Timestamp = s.parse().map_err(serde::de::Error::custom)?;
+            // Protobuf timestamps count nanos forward from the second, even before the epoch.
+            let mut seconds = timestamp.as_second();
+            let mut nanos = timestamp.subsec_nanosecond();
+            if nanos < 0 {
+                seconds -= 1;
+                nanos += 1_000_000_000;
+            }
+            Ok(Time { seconds, nanos })
         }
     }
 
@@ -94,8 +98,7 @@ pub mod v1 {
                 nanos: 0,
             };
             let json = serde_json::to_string(&t).unwrap();
-            // Depending on chrono version/timezone, output might vary slightly, but should be RFC3339
-            assert!(json.contains("2023-03-15T16:00:00"));
+            assert_eq!(json, "\"2023-03-15T16:00:00+00:00\"");
 
             let t2: Time = serde_json::from_str(&json).unwrap();
             assert_eq!(t.seconds, t2.seconds);
@@ -108,6 +111,31 @@ pub mod v1 {
             let t: Time = serde_json::from_str(json).unwrap();
             assert_eq!(t.seconds, 1678896000);
             assert_eq!(t.nanos, 123456000);
+        }
+
+        #[test]
+        fn test_time_with_offset_and_before_epoch() {
+            let t: Time = serde_json::from_str("\"2023-03-16T01:00:00+09:00\"").unwrap();
+            assert_eq!((t.seconds, t.nanos), (1678896000, 0));
+
+            let t: Time = serde_json::from_str("\"1969-12-31T23:59:59.5Z\"").unwrap();
+            assert_eq!((t.seconds, t.nanos), (-1, 500_000_000));
+            assert_eq!(
+                serde_json::to_string(&t).unwrap(),
+                "\"1969-12-31T23:59:59.500+00:00\""
+            );
+        }
+
+        #[test]
+        fn test_time_rejects_invalid_values() {
+            assert!(serde_json::from_str::<Time>("\"2023-03-15T16:00:00\"").is_err());
+            assert!(
+                serde_json::to_string(&Time {
+                    seconds: 0,
+                    nanos: -1
+                })
+                .is_err()
+            );
         }
     }
 }

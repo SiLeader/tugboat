@@ -82,7 +82,7 @@ impl MigrationContext for FakeContext {
     ) -> Result<VmMigrationStatusResponse, RuntimeError> {
         Ok(VmMigrationStatusResponse {
             phase: self.migration_phase.clone(),
-            message: format!("{:?}", &self.migration_phase),
+            message: format!("{:?}", self.migration_phase),
             bytes_transferred: None,
             bytes_remaining: None,
             ram_dirty_rate_mbps: None,

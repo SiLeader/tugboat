@@ -42,4 +42,5 @@ message StorageClassSpec {
   repeated string mount_options = 12;
   optional string volume_binding_mode = 13;
   repeated TopologySelectorTerm allowed_topologies = 14;
+  SecretReference controller_delete_secret_ref = 15;
 }

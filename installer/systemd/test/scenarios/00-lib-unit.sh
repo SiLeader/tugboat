@@ -197,7 +197,7 @@ test_install_cni_plugins() (
     local tmpfiles_dir="${TMP_DIR}/tmpfiles"
     local subnet="10.42.0.0/16"
 
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     fetch_tarball() {
         local url="$1"
         local sha256="$2"
@@ -242,7 +242,7 @@ test_install_cni_plugins_dynamic_mode() (
     local tmpfiles_dir="${TMP_DIR}/tmpfiles-dynamic"
     local subnet="10.43.0.0/16"
 
-    # shellcheck disable=SC2317
+    # shellcheck disable=SC2317,SC2329
     fetch_tarball() {
         local url="$1"
         local dest_dir="$3"

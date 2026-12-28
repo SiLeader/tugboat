@@ -5,8 +5,7 @@ use crate::provisioning::{
     build_persistent_volume, claim_access_modes, claim_access_type, dynamic_volume_name,
     existing_pv_matches_claim, is_retryable_csi_cleanup_error, load_secret_reference,
     persistent_volume_capacity_bytes, provisioner_config, pvc_identity,
-    reclaim_policy_from_storage_class, requested_capacity_bytes, storage_class_csi_config,
-    storage_class_provisioner,
+    reclaim_policy_from_storage_class, requested_capacity_bytes, storage_class_provisioner,
 };
 use std::collections::HashMap;
 use std::time::Duration;
@@ -219,7 +218,6 @@ impl PvcProvisionerReconciler {
         };
 
         let (provisioner, parameters) = storage_class_provisioner(&storage_class)?;
-        let csi_config = storage_class_csi_config(&storage_class)?;
         let Some(provisioner_config) = provisioner_config(&self.config, &provisioner) else {
             return Ok(Action::await_change());
         };
@@ -239,13 +237,14 @@ impl PvcProvisionerReconciler {
         let access_modes = claim_access_modes(&namespace, &name, &spec.access_modes)?;
         let access_type = claim_access_type(&namespace, &name, spec.volume_mode.as_deref())?;
         let requested_capacity_bytes = requested_capacity_bytes(&namespace, &name, spec)?;
+        let endpoint = provisioner_config.effective_endpoint()?;
         let volume_content_source = match self
             .resolve_data_source(
                 &pvc,
                 &namespace,
                 &name,
                 &provisioner,
-                &provisioner_config.socket_path,
+                &endpoint,
                 requested_capacity_bytes,
             )
             .await?
@@ -253,15 +252,19 @@ impl PvcProvisionerReconciler {
             DataSourceResolution::Ready(source) => source,
             DataSourceResolution::Pending(action) => return Ok(action),
         };
-        let controller_create_secrets = load_secret_reference(
-            &self.client,
-            csi_config.controller_create_secret_ref.as_ref(),
-        )
-        .await?;
         let bound_volume_name = spec.volume_name.clone().filter(|value| !value.is_empty());
         let pv_name = bound_volume_name
             .clone()
             .unwrap_or_else(|| dynamic_volume_name(&namespace, &name, uid.as_deref()));
+        let csi_config = crate::provisioning::storage_class_csi_config_for_context(
+            &storage_class,
+            &namespace,
+            &name,
+            &pv_name,
+        )?;
+        let create_secret_ref = csi_config.controller_create_secret_ref.clone();
+        let controller_create_secrets =
+            load_secret_reference(&self.client, create_secret_ref.as_ref()).await?;
 
         let pv_api: Api<PersistentVolume> = Api::all(self.client.clone());
         let mut created_pv = false;
@@ -285,15 +288,16 @@ impl PvcProvisionerReconciler {
         } else {
             let provisioned_volume = match self
                 .csi_operator
-                .create_volume_with_source(
-                    &provisioner_config.socket_path,
+                .create_volume_with_topology_requirements_endpoint(
+                    &endpoint,
                     pv_name.clone(),
                     requested_capacity_bytes,
-                    parameters,
+                    crate::provisioning::strip_k8s_csi_parameters(&parameters),
                     access_modes.clone(),
                     access_type,
                     controller_create_secrets.clone(),
                     csi_config.mount_options.clone(),
+                    accessibility_topologies.topologies.clone(),
                     accessibility_topologies.topologies,
                     volume_content_source.clone(),
                 )
@@ -360,7 +364,7 @@ impl PvcProvisionerReconciler {
                     let Some(existing) = pv_api.get(&pv_name).await? else {
                         if !self
                             .cleanup_csi_volume_with_retry(
-                                &provisioner_config.socket_path,
+                                &endpoint,
                                 &volume_id,
                                 &controller_create_secrets,
                             )
@@ -384,7 +388,7 @@ impl PvcProvisionerReconciler {
                     )? {
                         if !self
                             .cleanup_csi_volume_with_retry(
-                                &provisioner_config.socket_path,
+                                &endpoint,
                                 &volume_id,
                                 &controller_create_secrets,
                             )
@@ -404,7 +408,7 @@ impl PvcProvisionerReconciler {
                 Err(err) => {
                     if !self
                         .cleanup_csi_volume_with_retry(
-                            &provisioner_config.socket_path,
+                            &endpoint,
                             &volume_id,
                             &controller_create_secrets,
                         )
@@ -429,7 +433,7 @@ impl PvcProvisionerReconciler {
                     pv_name
                 );
                 self.cleanup_orphaned_volume(
-                    &provisioner_config.socket_path,
+                    &endpoint,
                     provisioned_volume_id.as_deref(),
                     &controller_create_secrets,
                     &pv_api,
@@ -448,7 +452,7 @@ impl PvcProvisionerReconciler {
                     pv_name
                 );
                 self.cleanup_orphaned_volume(
-                    &provisioner_config.socket_path,
+                    &endpoint,
                     provisioned_volume_id.as_deref(),
                     &controller_create_secrets,
                     &pv_api,
@@ -475,7 +479,7 @@ impl PvcProvisionerReconciler {
                 name: name.clone(),
             }
         })?;
-        let mut latest_changed = false;
+        let mut latest_spec_changed = false;
         if let Some(existing_volume_name) = latest_spec
             .volume_name
             .as_deref()
@@ -491,7 +495,7 @@ impl PvcProvisionerReconciler {
                         pv_name
                     );
                     self.cleanup_orphaned_volume(
-                        &provisioner_config.socket_path,
+                        &endpoint,
                         provisioned_volume_id.as_deref(),
                         &controller_create_secrets,
                         &pv_api,
@@ -503,9 +507,10 @@ impl PvcProvisionerReconciler {
             }
         } else {
             latest_spec.volume_name = Some(pv_name.clone());
-            latest_changed = true;
+            latest_spec_changed = true;
         }
 
+        let mut latest_status_changed = false;
         let mut effective_capacity_bytes = persistent_volume_capacity_bytes(&current_pv)?;
         let mut resize_pending = current_pv
             .status
@@ -519,15 +524,20 @@ impl PvcProvisionerReconciler {
             };
             if needs_resize {
                 if !csi_config.allow_volume_expansion {
-                    latest_changed |= apply_pvc_status(
+                    latest_status_changed |= apply_pvc_status(
                         &mut latest,
                         "ResizeRejected",
                         effective_capacity_bytes,
                         false,
                     );
-                    if latest_changed {
-                        pvc_api.replace(&name, latest).await?;
-                    }
+                    persist_pvc_changes(
+                        &pvc_api,
+                        &name,
+                        latest,
+                        latest_spec_changed,
+                        latest_status_changed,
+                    )
+                    .await?;
                     return Ok(Action::await_change());
                 }
 
@@ -544,15 +554,20 @@ impl PvcProvisionerReconciler {
                             namespace,
                             name
                         );
-                        latest_changed |= apply_pvc_status(
+                        latest_status_changed |= apply_pvc_status(
                             &mut latest,
                             "ResizeRejected",
                             effective_capacity_bytes,
                             false,
                         );
-                        if latest_changed {
-                            pvc_api.replace(&name, latest).await?;
-                        }
+                        persist_pvc_changes(
+                            &pvc_api,
+                            &name,
+                            latest,
+                            latest_spec_changed,
+                            latest_status_changed,
+                        )
+                        .await?;
                         return Ok(Action::await_change());
                     };
                     if csi.volume_handle.is_empty() {
@@ -574,10 +589,49 @@ impl PvcProvisionerReconciler {
                     } else {
                         Vec::new()
                     };
+                if !self
+                    .controller_supports(&endpoint, ControllerCapability::ExpandVolume)
+                    .await?
+                {
+                    tracing::warn!(
+                        "CSI driver for PersistentVolume '{}' does not advertise EXPAND_VOLUME; skipping expansion",
+                        pv_name
+                    );
+                    return Ok(self.requeue_action());
+                }
+                // Check ONLINE vs OFFLINE volume expansion capability (fail closed on RPC error).
+                let plugin_caps = self.csi_operator.get_plugin_capabilities(&endpoint).await?;
+                let has_online = plugin_caps
+                    .contains(&tugboat_csi_operator::PluginCapability::VolumeExpansionOnline);
+                let has_offline = plugin_caps
+                    .contains(&tugboat_csi_operator::PluginCapability::VolumeExpansionOffline);
+                if has_offline && !has_online {
+                    let va_api: Api<tugboat_resources::manifests::storage::v1::VolumeAttachment> =
+                        Api::all(self.client.clone());
+                    let has_va = va_api.list().await?.iter().any(|va| {
+                        va.spec
+                            .as_ref()
+                            .and_then(|s| s.source.as_ref())
+                            .and_then(|src| src.persistent_volume_name.as_deref())
+                            == Some(pv_name.as_str())
+                    });
+                    let has_attached_node = current_pv
+                        .status
+                        .as_ref()
+                        .and_then(|s| s.attached_node.as_deref())
+                        .is_some_and(|n| !n.is_empty());
+                    if has_va || has_attached_node {
+                        tracing::info!(
+                            "Delaying offline expansion for PersistentVolume '{}' while still attached",
+                            pv_name
+                        );
+                        return Ok(self.requeue_action());
+                    }
+                }
                 let expanded = self
                     .csi_operator
-                    .controller_expand(
-                        &provisioner_config.socket_path,
+                    .controller_expand_endpoint(
+                        &endpoint,
                         volume_id,
                         requested_capacity_bytes,
                         access_modes[0],
@@ -591,8 +645,9 @@ impl PvcProvisionerReconciler {
                 if let Some(spec) = current_pv.spec.as_mut() {
                     spec.capacity_bytes = Some(expanded.capacity_bytes);
                 }
+                let mut saved_pv = pv_api.replace(&pv_name, current_pv).await?;
                 apply_pv_status(
-                    &mut current_pv,
+                    &mut saved_pv,
                     if expanded.node_expansion_required {
                         "NodeExpansionPending"
                     } else {
@@ -601,13 +656,13 @@ impl PvcProvisionerReconciler {
                     Some(expanded.capacity_bytes),
                     expanded.node_expansion_required,
                 );
-                pv_api.replace(&pv_name, current_pv).await?;
+                pv_api.replace_status(&pv_name, saved_pv).await?;
                 effective_capacity_bytes = Some(expanded.capacity_bytes);
                 resize_pending = expanded.node_expansion_required;
             }
         }
 
-        latest_changed |= apply_pvc_status(
+        latest_status_changed |= apply_pvc_status(
             &mut latest,
             if resize_pending {
                 "NodeExpansionPending"
@@ -617,9 +672,14 @@ impl PvcProvisionerReconciler {
             effective_capacity_bytes,
             resize_pending,
         );
-        if latest_changed {
-            pvc_api.replace(&name, latest).await?;
-        }
+        persist_pvc_changes(
+            &pvc_api,
+            &name,
+            latest,
+            latest_spec_changed,
+            latest_status_changed,
+        )
+        .await?;
         Ok(Action::await_change())
     }
 
@@ -632,14 +692,38 @@ impl PvcProvisionerReconciler {
         // its backing CSI volume via its finalizer.
         Ok(Action::await_change())
     }
+}
 
+/// Persist PVC spec changes (e.g. `spec.volumeName`) via `replace()` and status
+/// changes via `replace_status()` because the apiserver ignores status on PUT.
+async fn persist_pvc_changes(
+    pvc_api: &Api<PersistentVolumeClaim>,
+    name: &str,
+    latest: PersistentVolumeClaim,
+    spec_changed: bool,
+    status_changed: bool,
+) -> Result<(), ControllerError> {
+    if spec_changed {
+        let desired_status = latest.status.clone();
+        let mut saved = pvc_api.replace(name, latest).await?;
+        if let Some(status) = desired_status {
+            saved.status = Some(status);
+            pvc_api.replace_status(name, saved).await?;
+        }
+    } else if status_changed {
+        pvc_api.replace_status(name, latest).await?;
+    }
+    Ok(())
+}
+
+impl PvcProvisionerReconciler {
     async fn resolve_data_source(
         &self,
         pvc: &PersistentVolumeClaim,
         namespace: &str,
         name: &str,
         target_driver: &str,
-        socket_path: &str,
+        socket_endpoint: &tugboat_csi_operator::CsiEndpoint,
         requested_capacity_bytes: Option<i64>,
     ) -> Result<DataSourceResolution, ControllerError> {
         let Some(data_source) = pvc.spec.as_ref().and_then(|spec| spec.data_source.as_ref()) else {
@@ -649,7 +733,10 @@ impl PvcProvisionerReconciler {
         match data_source.kind.as_str() {
             "VolumeSnapshot" => {
                 if !self
-                    .controller_supports(socket_path, ControllerCapability::CreateDeleteSnapshot)
+                    .controller_supports(
+                        socket_endpoint,
+                        ControllerCapability::CreateDeleteSnapshot,
+                    )
                     .await?
                 {
                     self.apply_data_source_condition(
@@ -794,7 +881,7 @@ impl PvcProvisionerReconciler {
             }
             "PersistentVolumeClaim" => {
                 if !self
-                    .controller_supports(socket_path, ControllerCapability::CloneVolume)
+                    .controller_supports(socket_endpoint, ControllerCapability::CloneVolume)
                     .await?
                 {
                     self.apply_data_source_condition(
@@ -852,12 +939,12 @@ impl PvcProvisionerReconciler {
 
     async fn controller_supports(
         &self,
-        socket_path: &str,
+        endpoint: &tugboat_csi_operator::CsiEndpoint,
         capability: ControllerCapability,
     ) -> Result<bool, ControllerError> {
         Ok(self
             .csi_operator
-            .controller_capabilities(socket_path)
+            .controller_capabilities_endpoint(endpoint)
             .await?
             .contains(&capability))
     }
@@ -945,7 +1032,7 @@ impl PvcProvisionerReconciler {
 
     async fn cleanup_orphaned_volume(
         &self,
-        socket_path: &str,
+        endpoint: &tugboat_csi_operator::CsiEndpoint,
         volume_id: Option<&str>,
         volume_delete_secrets: &std::collections::HashMap<String, String>,
         pv_api: &Api<PersistentVolume>,
@@ -953,7 +1040,7 @@ impl PvcProvisionerReconciler {
     ) -> Result<(), ControllerError> {
         if let Some(volume_id) = volume_id {
             let deleted = self
-                .cleanup_csi_volume_with_retry(socket_path, volume_id, volume_delete_secrets)
+                .cleanup_csi_volume_with_retry(endpoint, volume_id, volume_delete_secrets)
                 .await;
             if !deleted {
                 return Err(ControllerError::ProvisioningCleanupFailed {
@@ -968,7 +1055,7 @@ impl PvcProvisionerReconciler {
     /// Attempts to delete a CSI volume with up to 3 retries on failure.
     async fn cleanup_csi_volume_with_retry(
         &self,
-        socket_path: &str,
+        endpoint: &tugboat_csi_operator::CsiEndpoint,
         volume_id: &str,
         secrets: &std::collections::HashMap<String, String>,
     ) -> bool {
@@ -977,7 +1064,7 @@ impl PvcProvisionerReconciler {
         for attempt in 1..=MAX_RETRIES {
             match self
                 .csi_operator
-                .delete_volume(socket_path, volume_id.to_string(), secrets.clone())
+                .delete_volume_endpoint(endpoint, volume_id.to_string(), secrets.clone())
                 .await
             {
                 Ok(()) | Err(tugboat_csi_operator::Error::VolumeNotFound) => return true,

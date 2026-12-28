@@ -69,6 +69,7 @@ fn cpu_increase_with_flag_enabled_is_hotpluggable() {
         current_memory_bytes: 1024,
         current_nic_ids: vec![],
         current_volume_ids: vec![],
+        has_virtiofs_volumes: false,
     };
     let desired = HotplugDesired {
         desired_cpu_cores: 4,
@@ -102,6 +103,7 @@ fn cpu_increase_with_flag_disabled_returns_empty_plan() {
         current_memory_bytes: 1024,
         current_nic_ids: vec![],
         current_volume_ids: vec![],
+        has_virtiofs_volumes: false,
     };
     let desired = HotplugDesired {
         desired_cpu_cores: 4,
@@ -140,6 +142,7 @@ fn mixed_hotplug_and_unsupported_change() {
         current_memory_bytes: 1024,
         current_nic_ids: vec![],
         current_volume_ids: vec![],
+        has_virtiofs_volumes: false,
     };
     let desired = HotplugDesired {
         desired_cpu_cores: 4,
@@ -148,6 +151,7 @@ fn mixed_hotplug_and_unsupported_change() {
         nics_added: vec![VmNetworkConfig {
             iface_name: "eth0".to_string(),
             mac_address: "52:54:00:00:00:01".to_string(),
+            mtu: None,
         }],
         volumes_added: vec![VmVolumeConfig::block("/var/lib/test.img", "raw", false)],
     };

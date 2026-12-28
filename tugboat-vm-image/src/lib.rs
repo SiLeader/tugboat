@@ -17,9 +17,9 @@ mod compress;
 pub mod pull;
 pub mod push;
 
-use oci_distribution::client::{ClientConfig, ClientProtocol};
-use oci_distribution::errors::OciDistributionError;
-use oci_distribution::{Client, ParseError};
+use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::errors::OciDistributionError;
+use oci_client::{Client, ParseError};
 use thiserror::Error;
 
 pub(crate) const METADATA_MEDIA_TYPE: &str = "application/vnd.tugboat.metadata.v1+json";

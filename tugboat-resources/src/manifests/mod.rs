@@ -23,3 +23,4 @@ pub mod coordination;
 pub mod core;
 pub mod meta;
 pub mod snapshot;
+pub mod storage;

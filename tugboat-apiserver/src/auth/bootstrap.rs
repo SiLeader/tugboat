@@ -186,7 +186,7 @@ fn builtin_aggregate_children() -> Vec<ClusterRole> {
 fn admin_rules() -> Vec<PolicyRule> {
     vec![
         policy_rule(
-            &["core", "apps", "coordination", "snapshot"],
+            &["core", "apps", "coordination", "snapshot", "storage"],
             &["*"],
             &["*"],
         ),
@@ -232,7 +232,7 @@ fn view_rules() -> Vec<PolicyRule> {
             &["get", "list", "watch"],
         ),
         policy_rule(
-            &["apps", "coordination", "snapshot"],
+            &["apps", "coordination", "snapshot", "storage"],
             &["*"],
             &["get", "list", "watch"],
         ),

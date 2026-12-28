@@ -14,6 +14,7 @@ use tugboat_client::{Api, TugboatClient, WatchParams};
 use tugboat_csi_operator::TugboatCsiOperator;
 use tugboat_resources::ObjectMetaResource;
 use tugboat_resources::manifests::core::v1::{PersistentVolume, PersistentVolumeClaim};
+use tugboat_resources::manifests::storage::v1::VolumeAttachment;
 
 #[derive(Clone)]
 struct PersistentVolumeCleanupReconciler {
@@ -90,6 +91,20 @@ impl PersistentVolumeCleanupReconciler {
             return self.remove_finalizer_if_present(persistent_volume).await;
         }
 
+        // Check VolumeAttachments BEFORE invoking `finalizer()` so we requeue cleanly
+        // at `requeue_interval()` with an INFO log instead of ERROR backoff spam.
+        if persistent_volume.deletion_timestamp().is_some()
+            && persistent_volume.has_finalizer(PV_FINALIZER)
+            && let Some(name) = persistent_volume.name()
+            && self.has_active_volume_attachments(name).await?
+        {
+            tracing::info!(
+                "Delaying DeleteVolume for PersistentVolume '{}' until all VolumeAttachments are removed",
+                name
+            );
+            return Ok(self.requeue_action());
+        }
+
         let api: Api<PersistentVolume> = Api::all(self.client.clone());
         finalizer(&api, PV_FINALIZER, persistent_volume, {
             let this = self.clone();
@@ -158,11 +173,24 @@ impl PersistentVolumeCleanupReconciler {
         if csi.volume_handle.is_empty() {
             return Err(ControllerError::MissingVolumeHandle { name });
         }
-        let controller_create_secrets = match load_secret_reference(
-            &self.client,
-            csi.controller_create_secret_ref.as_ref(),
-        )
-        .await
+
+        // Wait until all VolumeAttachments referencing this PV are gone before DeleteVolume
+        // (defense-in-depth in case an attachment appeared after `reconcile_applied` checked).
+        if self.has_active_volume_attachments(&name).await? {
+            tracing::info!(
+                "Delaying DeleteVolume for PersistentVolume '{}' until all VolumeAttachments are removed",
+                name
+            );
+            // Must return Err so `finalizer()` keeps PV_FINALIZER and retries later.
+            return Err(ControllerError::VolumeStillAttached { name });
+        }
+
+        let delete_secret_ref = csi
+            .controller_delete_secret_ref
+            .as_ref()
+            .or(csi.controller_create_secret_ref.as_ref());
+        let controller_delete_secrets = match load_secret_reference(&self.client, delete_secret_ref)
+            .await
         {
             Ok(secrets) => secrets,
             Err(ControllerError::Client(tugboat_client::Error::Api(status)))
@@ -177,11 +205,12 @@ impl PersistentVolumeCleanupReconciler {
             Err(err) => return Err(err),
         };
 
+        let endpoint = provisioner_config.effective_endpoint()?;
         self.delete_volume_with_retry(
             &name,
-            &provisioner_config.socket_path,
+            &endpoint,
             csi.volume_handle.clone(),
-            controller_create_secrets,
+            controller_delete_secrets,
         )
         .await?;
         Ok(Action::await_change())
@@ -190,7 +219,7 @@ impl PersistentVolumeCleanupReconciler {
     async fn delete_volume_with_retry(
         &self,
         persistent_volume_name: &str,
-        socket_path: &str,
+        endpoint: &tugboat_csi_operator::CsiEndpoint,
         volume_handle: String,
         secrets: std::collections::HashMap<String, String>,
     ) -> Result<(), ControllerError> {
@@ -200,7 +229,7 @@ impl PersistentVolumeCleanupReconciler {
         for attempt in 1..=MAX_RETRIES {
             match self
                 .csi_operator
-                .delete_volume(socket_path, volume_handle.clone(), secrets.clone())
+                .delete_volume_endpoint(endpoint, volume_handle.clone(), secrets.clone())
                 .await
             {
                 Ok(()) | Err(tugboat_csi_operator::Error::VolumeNotFound) => return Ok(()),
@@ -244,6 +273,17 @@ impl PersistentVolumeCleanupReconciler {
         Ok(())
     }
 
+    async fn has_active_volume_attachments(&self, pv_name: &str) -> Result<bool, ControllerError> {
+        let va_api: Api<VolumeAttachment> = Api::all(self.client.clone());
+        Ok(va_api.list().await?.iter().any(|va| {
+            va.spec
+                .as_ref()
+                .and_then(|s| s.source.as_ref())
+                .and_then(|src| src.persistent_volume_name.as_deref())
+                == Some(pv_name)
+        }))
+    }
+
     async fn bound_claim_exists(
         &self,
         persistent_volume: &PersistentVolume,
@@ -280,7 +320,17 @@ impl PersistentVolumeCleanupReconciler {
         let api: Api<PersistentVolume> = Api::all(self.client.clone());
         let mut updated = persistent_volume;
         updated.remove_finalizer(PV_FINALIZER);
-        api.replace(&name, updated).await?;
+        let updated = api.replace(&name, updated).await?;
+        if updated.deletion_timestamp().is_some() && !updated.has_finalizers() {
+            match api.delete(&name).await {
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        "Failed to delete PersistentVolume '{name}' after finalizer removal: {err}"
+                    );
+                }
+            }
+        }
         Ok(Action::await_change())
     }
 }

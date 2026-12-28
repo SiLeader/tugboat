@@ -18,16 +18,18 @@ metadata:
   namespace: default
   name: namespaced-network
 spec:
-  subnet: 192.168.1.0/24
+  bridge:
+    subnet: 192.168.1.0/24
+  binding:
+    mode: TcRedirect
+    guestConfigMode: Dhcp
 ---
 apiVersion: v1
 kind: ClusterNetworkClass
 metadata:
   name: cluster-network
 spec:
-  cniPlugin: flannel
-  flannel:
-    subnetFile: /run/flannel/subnet.env
-    dataDir: /var/lib/cni/flannel
-    hairpinMode: true
-    defaultGateway: true
+  existingNetwork: default
+  binding:
+    mode: TcRedirect
+    guestConfigMode: Dhcp

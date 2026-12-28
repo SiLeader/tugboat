@@ -115,12 +115,6 @@ const CLUSTER_DEFAULT_OPS: ResourceOperations = ResourceOperations {
     status_update: false,
 };
 
-const CLUSTER_STATUS_OPS: ResourceOperations = ResourceOperations {
-    status_patch: true,
-    status_update: true,
-    ..CLUSTER_DEFAULT_OPS
-};
-
 const NAMESPACED_DEFAULT_OPS: ResourceOperations = ResourceOperations {
     create: true,
     list: true,
@@ -130,12 +124,6 @@ const NAMESPACED_DEFAULT_OPS: ResourceOperations = ResourceOperations {
     delete: false,
     status_patch: false,
     status_update: false,
-};
-
-const NAMESPACED_STATUS_OPS: ResourceOperations = ResourceOperations {
-    status_patch: true,
-    status_update: true,
-    ..NAMESPACED_DEFAULT_OPS
 };
 
 const NODE_OPS: ResourceOperations = ResourceOperations {
@@ -202,6 +190,45 @@ const CONFIGMAP_OPS: ResourceOperations = ResourceOperations {
     update: true,
     delete: true,
     ..NAMESPACED_DEFAULT_OPS
+};
+
+const NETWORK_CLASS_OPS: ResourceOperations = ResourceOperations {
+    delete: true,
+    status_patch: true,
+    status_update: true,
+    ..NAMESPACED_DEFAULT_OPS
+};
+
+const CLUSTER_NETWORK_CLASS_OPS: ResourceOperations = ResourceOperations {
+    delete: true,
+    status_patch: true,
+    status_update: true,
+    ..CLUSTER_DEFAULT_OPS
+};
+
+const CSI_DRIVER_OPS: ResourceOperations = ResourceOperations {
+    patch: true,
+    update: true,
+    delete: true,
+    ..CLUSTER_DEFAULT_OPS
+};
+
+const CSI_NODE_OPS: ResourceOperations = ResourceOperations {
+    patch: true,
+    update: true,
+    delete: true,
+    status_patch: true,
+    status_update: true,
+    ..CLUSTER_DEFAULT_OPS
+};
+
+const VOLUME_ATTACHMENT_OPS: ResourceOperations = ResourceOperations {
+    patch: true,
+    update: true,
+    delete: true,
+    status_patch: true,
+    status_update: true,
+    ..CLUSTER_DEFAULT_OPS
 };
 
 const STORAGE_CLASS_OPS: ResourceOperations = ResourceOperations {
@@ -308,7 +335,7 @@ descriptor!(
     "networkclasses",
     "networkclass",
     Namespaced,
-    NAMESPACED_STATUS_OPS
+    NETWORK_CLASS_OPS
 );
 descriptor!(
     CLUSTER_NETWORK_CLASS,
@@ -318,7 +345,7 @@ descriptor!(
     "clusternetworkclasses",
     "clusternetworkclass",
     Cluster,
-    CLUSTER_STATUS_OPS
+    CLUSTER_NETWORK_CLASS_OPS
 );
 descriptor!(
     NODE, "core", "v1", "Node", "nodes", "node", Cluster, NODE_OPS
@@ -509,6 +536,36 @@ descriptor!(
     Cluster,
     CLUSTER_SNAPSHOT_RESOURCE_OPS
 );
+descriptor!(
+    CSI_DRIVER,
+    "storage",
+    "v1",
+    "CsiDriver",
+    "csidrivers",
+    "csidriver",
+    Cluster,
+    CSI_DRIVER_OPS
+);
+descriptor!(
+    CSI_NODE,
+    "storage",
+    "v1",
+    "CsiNode",
+    "csinodes",
+    "csinode",
+    Cluster,
+    CSI_NODE_OPS
+);
+descriptor!(
+    VOLUME_ATTACHMENT,
+    "storage",
+    "v1",
+    "VolumeAttachment",
+    "volumeattachments",
+    "volumeattachment",
+    Cluster,
+    VOLUME_ATTACHMENT_OPS
+);
 
 pub const ALL_RESOURCE_DESCRIPTORS: &[ResourceApiDescriptor] = &[
     CUSTOM_RESOURCE_DEFINITION,
@@ -537,6 +594,9 @@ pub const ALL_RESOURCE_DESCRIPTORS: &[ResourceApiDescriptor] = &[
     VOLUME_SNAPSHOT_CONTENT,
     VOLUME_SNAPSHOT_CLASS,
     SHIP_SNAPSHOT,
+    CSI_DRIVER,
+    CSI_NODE,
+    VOLUME_ATTACHMENT,
 ];
 
 pub fn all_resource_descriptors() -> &'static [ResourceApiDescriptor] {

@@ -177,6 +177,9 @@ impl Scheduler {
             all_persistent_volume_claims: cache.persistent_volume_claims().to_vec(),
             all_persistent_volumes: cache.persistent_volumes().to_vec(),
             all_storage_classes: cache.storage_classes().to_vec(),
+            all_csi_nodes: cache.csi_nodes().to_vec(),
+            all_csi_drivers: cache.csi_drivers().to_vec(),
+            all_volume_attachments: cache.volume_attachments().to_vec(),
         };
 
         let Some(selected_node) = self.framework.schedule(&ctx, cache.nodes()) else {
