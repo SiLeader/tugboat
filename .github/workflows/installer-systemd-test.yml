@@ -152,6 +152,13 @@ jobs:
           mkdir -p target/release
           tar -C target/release -xzf installer/systemd/test/artifacts/prebuilt-release-binaries.tar.gz
 
+      # The test containers share the host kernel but cannot install its modules.
+      - name: Load kernel modules for flanneld
+        if: matrix.scenario == '09-flanneld-daemon'
+        shell: bash
+        run: |
+          sudo modprobe -a br_netfilter vxlan
+
       - name: Run scenario
         shell: bash
         run: |

@@ -233,7 +233,8 @@ fetch_tarball() {
             log_error "Checksum verification failed for ${url}"
             exit 1
         fi
-        tar xzf archive.tar.gz -C "${dest_dir}" || exit 1
+        # Release archives may record a build user's uid; tugboat-agent only accepts root-owned CNI plugins.
+        tar --no-same-owner -xzf archive.tar.gz -C "${dest_dir}" || exit 1
     )
 }
 

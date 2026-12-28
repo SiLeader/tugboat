@@ -39,12 +39,12 @@ RUN wget https://github.com/containernetworking/plugins/releases/download/v1.9.0
     echo '58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28  cni-plugins-linux-amd64-v1.9.0.tgz' > plugin.sum && \
     sha256sum --check plugin.sum && \
     mkdir /plugins && \
-    tar xzvf cni-plugins-linux-amd64-v1.9.0.tgz -C /plugins
+    tar --no-same-owner -xzvf cni-plugins-linux-amd64-v1.9.0.tgz -C /plugins
 
 RUN wget https://github.com/flannel-io/flannel/releases/download/v0.28.2/flannel-v0.28.2-linux-amd64.tar.gz && \
     echo 'dda1d5120ae6678666eef492531a7ad04492f80bd7740e5f9739908ef12f1bee  flannel-v0.28.2-linux-amd64.tar.gz' > flannel.sum && \
     sha256sum --check flannel.sum && \
-    tar xzvf flannel-v0.28.2-linux-amd64.tar.gz -C /plugins
+    tar --no-same-owner -xzvf flannel-v0.28.2-linux-amd64.tar.gz -C /plugins
 
 FROM debian:bookworm-slim
 
