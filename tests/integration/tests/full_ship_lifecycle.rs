@@ -1208,6 +1208,11 @@ fn node_manifest(name: &str, cpu: u64, memory: u64, unschedulable: bool) -> Valu
                     "name": "bridge",
                     "ready": true,
                     "message": "ready"
+                },
+                {
+                    "name": "host-local",
+                    "ready": true,
+                    "message": "ready"
                 }
             ]
         }

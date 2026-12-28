@@ -313,7 +313,7 @@ fn build_tls_server_config(tls: TlsConfig) -> Result<ServerConfig, std::io::Erro
     };
     let key = key.clone_key();
 
-    let provider = Arc::new(crypto::ring::default_provider());
+    let provider = Arc::new(crypto::aws_lc_rs::default_provider());
     let builder = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| std::io::Error::other(format!("Failed to create TLS configuration: {e}")))?;
@@ -336,7 +336,7 @@ fn build_tls_server_config(tls: TlsConfig) -> Result<ServerConfig, std::io::Erro
         }
         let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(crypto::ring::default_provider()),
+            Arc::new(crypto::aws_lc_rs::default_provider()),
         )
         .build()
         .map_err(|e| std::io::Error::other(format!("Failed to configure client CA: {e}")))?;

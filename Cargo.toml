@@ -85,7 +85,7 @@ async-stream = "0.3.6"
 tokio-util = "0.7.18"
 
 # tls and cryptography
-rustls = { version = "0.23.43", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.43", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-pki-types = "1.15.1"
 ring = "0.17.14"
 x509-parser = "0.18.0"
