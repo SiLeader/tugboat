@@ -19,6 +19,7 @@ pub mod manifests;
 pub mod resource_api;
 pub mod resource_version;
 pub mod sized;
+pub mod timestamp;
 pub mod validators;
 
 pub const NODE_ARCH_LABEL_KEY: &str = "tugboat.cloud/arch";

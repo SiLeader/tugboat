@@ -18,7 +18,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signature as Ed25519Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use pkcs8::{
     DecodePrivateKey, DecodePublicKey, EncodePublicKey, LineEnding, ObjectIdentifier,
-    PrivateKeyInfo,
+    PrivateKeyInfoRef,
 };
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -619,12 +619,12 @@ fn parse_rsa_signing_key(bytes: &[u8], pkcs8: bool) -> Result<RsaSigningKey, Str
         match RsaKeyPair::from_pkcs8(bytes) {
             Ok(key_pair) => Ok(key_pair),
             Err(v1_error) => {
-                let private_key_info = PrivateKeyInfo::try_from(bytes)
+                let private_key_info = PrivateKeyInfoRef::try_from(bytes)
                     .map_err(|_| format!("invalid RSA private key: {v1_error}"))?;
                 if private_key_info.algorithm.oid != RSA_ENCRYPTION_OID {
                     return Err("PKCS#8 private key is not RSA".to_string());
                 }
-                RsaKeyPair::from_der(private_key_info.private_key)
+                RsaKeyPair::from_der(private_key_info.private_key.as_bytes())
             }
         }
     } else {
@@ -969,6 +969,7 @@ fn unix_timestamp() -> u64 {
 mod tests {
     use super::*;
     use pkcs8::der::Encode;
+    use pkcs8::der::asn1::BitStringRef;
     use pkcs8::{EncodePrivateKey, EncodePublicKey};
     use std::fs;
     use tugboat_resources::manifests::meta::v1::ObjectMeta;
@@ -1181,11 +1182,13 @@ VwIDAQAB
         ));
 
         let private_key_info =
-            PrivateKeyInfo::try_from(rsa_pkcs8.as_slice()).expect("PKCS#8 private key info");
-        let rsa_pkcs8_v2 = PrivateKeyInfo {
+            PrivateKeyInfoRef::try_from(rsa_pkcs8.as_slice()).expect("PKCS#8 private key info");
+        let rsa_pkcs8_v2 = PrivateKeyInfoRef {
             algorithm: private_key_info.algorithm,
             private_key: private_key_info.private_key,
-            public_key: Some(&rsa.public_key.pkcs1_der),
+            public_key: Some(
+                BitStringRef::from_bytes(&rsa.public_key.pkcs1_der).expect("public key bit string"),
+            ),
         }
         .to_der()
         .expect("PKCS#8 v2 DER");

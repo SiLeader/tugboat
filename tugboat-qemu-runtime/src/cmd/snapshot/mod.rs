@@ -73,7 +73,7 @@ pub async fn snapshot_create(config: QemuVmConfig, args: SnapshotCreateArgs) -> 
     let response = VmSnapshotCreateResponse {
         handle,
         runtime: RUNTIME_NAME.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: tugboat_resources::timestamp::to_rfc3339(jiff::Timestamp::now()),
         size_bytes: None,
     };
     write_json(&response)?;
@@ -166,7 +166,7 @@ fn derive_snapshot_handle(ship_id: &str) -> String {
     // Combine the ship id with a UTC timestamp and a short random suffix.
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let suffix = &suffix[..8];
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
     format!("{ship_id}-{timestamp}-{suffix}")
 }
 

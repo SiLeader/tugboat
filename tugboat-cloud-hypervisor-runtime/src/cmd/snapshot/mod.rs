@@ -103,7 +103,7 @@ async fn snapshot_create_request(
     let response = VmSnapshotCreateResponse {
         handle,
         runtime: RUNTIME_NAME.to_string(),
-        created_at: chrono::Utc::now().to_rfc3339(),
+        created_at: tugboat_resources::timestamp::to_rfc3339(jiff::Timestamp::now()),
         size_bytes: directory_size_bytes(&snapshot_dir),
     };
     Ok(response)
@@ -211,7 +211,8 @@ fn snapshot_list_request(
         let created_at = metadata
             .as_ref()
             .and_then(|m| m.modified().ok())
-            .and_then(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339().into())
+            .and_then(|t| jiff::Timestamp::try_from(t).ok())
+            .map(tugboat_resources::timestamp::to_rfc3339)
             .unwrap_or_default();
         snapshots.push(VmSnapshotEntry {
             handle,
@@ -226,7 +227,7 @@ fn snapshot_list_request(
 fn derive_snapshot_handle(ship_id: &str) -> String {
     let suffix = uuid::Uuid::new_v4().simple().to_string();
     let suffix = &suffix[..8];
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = jiff::Timestamp::now().strftime("%Y%m%d%H%M%S");
     format!("{ship_id}-{timestamp}-{suffix}")
 }
 
